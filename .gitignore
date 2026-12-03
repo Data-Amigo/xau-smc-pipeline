@@ -1,0 +1,20 @@
+# secrets
+.env
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# generated output (charts, reports, exports)
+data_out/*
+!data_out/.gitkeep
+
+# editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

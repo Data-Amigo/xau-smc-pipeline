@@ -1,0 +1,91 @@
+# Project XAU - strategy configuration (v1)
+# Every amount the system uses lives here. Nothing is hard-coded in the engine.
+# Trading rules: "XAU Strategy Master Spec v1 - SMC Liquidity Sweeps"
+# Engineering:   docs/XAU_Technical_Design_v0.1.pdf
+
+instrument:
+  symbol: XAUUSDm            # broker symbol in MT5
+  contract_size_oz: 100      # ounces per 1.00 lot (100 = standard; 1 = micro/cent-style)
+  min_lot: 0.01
+  lot_step: 0.01
+
+account:
+  starting_balance: 50       # USD - change freely, e.g. 500, 1500
+  risk_mode: percent         # percent | fixed
+  risk_percent: 1.0          # used when risk_mode = percent
+  risk_fixed_usd: 0.50       # used when risk_mode = fixed (e.g. 50 = risk $50 per trade)
+  sizing_mode: strict        # strict | min_lot | micro
+
+costs:
+  spread_usd: from_data      # or a number, e.g. 0.30
+  slippage_usd: 0.10         # charged on entry and on exit
+
+risk_limits:
+  max_open_trades: 1
+  max_trades_per_day: 2
+  daily_loss_limit_r: 2.0
+  max_drawdown_pct: 10.0     # circuit breaker from account peak
+  news_blackout_min: 30
+  kill_switch_dd_multiple: 1.5
+
+data:
+  timeframes: [H4, H1, M15, M5]
+  history_start: "2020-01-01"
+  chunk: month               # one request per month per timeframe
+  overlap_bars: 3            # re-read the last few bars on incremental pulls
+
+quality:
+  daily_break_max_minutes: 90      # longest gap still treated as the normal daily break
+  critical_gap_hours: 6            # a non-weekend, non-holiday gap longer than this fails the check
+  spike_range_multiple: 10         # candle range vs median range
+  spike_gap_multiple: 5            # open gap vs median range
+  spread_multiple: 10              # spread vs median spread
+  cross_tf_tolerance_points: 2     # H1 rebuilt from M5 vs stored H1
+  cross_tf_max_mismatch_pct: 0.5   # above this the check fails
+  completeness_min_ratio: 0.8      # a trading day needs >= 80% of the typical bar count
+  expected_weekly_open_hours_utc: [21, 22, 23]   # gold reopens Sunday ~22:00-23:00 UTC
+
+sessions_gmt:                # engine works in GMT; EAT = GMT + 3
+  asian_range: ["00:00", "06:00"]   # 03:00-09:00 EAT
+  london: ["07:00", "10:00"]        # 10:00-13:00 EAT (US/UK winter)
+  new_york: ["12:00", "15:00"]      # 15:00-18:00 EAT (US/UK winter)
+  dst_shift: true                   # London/NY move 1h earlier in US/UK summer
+
+definitions:
+  atr_period: 14
+  swing_n: {H4: 3, H1: 3, M15: 2, M5: 2}
+  equal_level_tolerance_atr: 0.1
+  sweep_min_atr: 0.1
+  sweep_max_atr: 1.5
+  mss_window_candles: 8
+  displacement_body_atr: 1.2
+  fvg_min_atr: 0.1
+  premium_discount_split: 0.5
+
+strategies:
+  A1: {enabled: true, bias_tf: H4, entry_tf: M15, entry: mss_close, require_discount: true}
+  A2: {enabled: true, bias_tf: H4, entry_tf: M15, entry: fvg_mid, require_discount: true, limit_expiry_candles: 6}
+  B1: {enabled: true, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: true, limit_expiry_candles: 6, session_exit: true}
+  B2: {enabled: true, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: false, limit_expiry_candles: 6, session_exit: true}
+
+stops_targets:
+  stop_buffer_atr: 0.2
+  min_stop_atr: 0.5
+  max_stop_atr: 3.0
+  target_r: 2.0
+  b_target_use_opposite_range_if_further: true
+
+execution:
+  market_fill: next_bar_open          # decision log 2026-12-03
+  same_bar_stop_and_target: stop_first
+
+testing:
+  build_period: ["2020-01-01", "2024-12-31"]
+  holdout_period: ["2025-01-01", "today"]
+  random_baseline_runs: 1000
+  pass_criteria:
+    min_trades_build: 100
+    min_expectancy_r: 0.2
+    beat_random_percentile: 95
+    holdout_min_ratio: 0.5
+    max_drawdown_pct: 15
