@@ -62,7 +62,7 @@ class IngestionLog(Base):
     rows_added: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")  # running|ok|failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running")  # running|ok|warning|failed|check
     message: Mapped[str | None] = mapped_column(Text)
     quality: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
 

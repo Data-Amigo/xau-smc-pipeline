@@ -3,6 +3,10 @@
 * Chunked: one calendar month per request, so a failure loses one month, not everything.
 * Idempotent: inserts skip rows that already exist (same symbol, timeframe, time).
 * Incremental: resumes from the last stored bar minus a small overlap.
+* Self-healing: if stored history starts later than `history_start` (for example after MT5's
+  "Max bars in chart" limit was lifted), the older months are backfilled on the next pull.
+* Honest: if the broker still has nothing older than a date after `history_start`, the pull
+  says so in a warning instead of reporting a quiet "ok".
 * Only closed candles are stored: the candle still forming is dropped.
 * Audited: every timeframe pull writes a row to `ingestion_log`.
 """
@@ -23,6 +27,9 @@ from xau.db.session import session_scope
 from xau.settings import TIMEFRAME_MINUTES
 
 INSERT_BATCH = 5_000
+# How late the first stored bar may be and still count as "starts at history_start":
+# covers a weekend plus a holiday at the very start of the range.
+HISTORY_START_TOLERANCE = timedelta(days=4)
 
 
 @dataclass
@@ -34,6 +41,7 @@ class PullResult:
     rows_added: int = 0
     log_id: int | None = None
     errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -57,14 +65,24 @@ def drop_unclosed(df: pd.DataFrame, timeframe: str, now: datetime) -> pd.DataFra
     return df[df["time_utc"] + tf <= pd.Timestamp(now)]
 
 
-def last_stored_time(engine: Engine, symbol: str, timeframe: str) -> datetime | None:
-    with session_scope(engine) as s:
-        value = s.execute(
-            select(func.max(Bar.time_utc)).where(Bar.symbol == symbol, Bar.timeframe == timeframe)
-        ).scalar()
+def _as_utc(value: datetime | None) -> datetime | None:
     if value is not None and value.tzinfo is None:  # SQLite returns naive datetimes
         value = value.replace(tzinfo=UTC)
     return value
+
+
+def stored_range(engine: Engine, symbol: str, timeframe: str) -> tuple[datetime | None, datetime | None]:
+    """(first, last) stored bar time, or (None, None) when nothing is stored."""
+    with session_scope(engine) as s:
+        first, last = s.execute(
+            select(func.min(Bar.time_utc), func.max(Bar.time_utc)).where(
+                Bar.symbol == symbol, Bar.timeframe == timeframe)
+        ).one()
+    return _as_utc(first), _as_utc(last)
+
+
+def last_stored_time(engine: Engine, symbol: str, timeframe: str) -> datetime | None:
+    return stored_range(engine, symbol, timeframe)[1]
 
 
 def _insert_ignore(engine: Engine):
@@ -108,37 +126,64 @@ def store_bars(engine: Engine, symbol: str, timeframe: str, df: pd.DataFrame) ->
     return count_bars(engine, symbol, timeframe) - before
 
 
+def pull_windows(want_from: datetime, end: datetime, first: datetime | None, last: datetime | None,
+                 overlap: timedelta) -> list[tuple[datetime, datetime]]:
+    """Which time windows a pull must request.
+
+    * Nothing stored: everything from `want_from` to `end`.
+    * Stored history starts too late: backfill `want_from` up to the first stored bar.
+    * Always: new bars from the last stored bar (minus an overlap) to `end`.
+    """
+    if first is None or last is None:
+        return [(want_from, end)]
+    windows = []
+    if first > want_from + HISTORY_START_TOLERANCE:
+        windows.append((want_from, min(first + overlap, end)))
+    windows.append((last - overlap, end))
+    return windows
+
+
 def pull_timeframe(source: PriceSource, engine: Engine, symbol: str, timeframe: str,
                    history_start: date, overlap_bars: int = 3, end: datetime | None = None) -> PullResult:
     end = end or utcnow()
-    last = last_stored_time(engine, symbol, timeframe)
-    if last is None:
-        start = datetime(history_start.year, history_start.month, history_start.day, tzinfo=UTC)
-    else:
-        start = last - timedelta(minutes=TIMEFRAME_MINUTES[timeframe] * overlap_bars)
+    want_from = datetime(history_start.year, history_start.month, history_start.day, tzinfo=UTC)
+    overlap = timedelta(minutes=TIMEFRAME_MINUTES[timeframe] * overlap_bars)
+    windows = pull_windows(want_from, end, *stored_range(engine, symbol, timeframe), overlap)
 
-    result = PullResult(timeframe=timeframe, from_utc=start, to_utc=end)
+    result = PullResult(timeframe=timeframe, from_utc=windows[0][0], to_utc=end)
     with session_scope(engine) as s:
-        log = IngestionLog(symbol=symbol, timeframe=timeframe, from_utc=start, to_utc=end, status="running")
+        log = IngestionLog(symbol=symbol, timeframe=timeframe, from_utc=result.from_utc, to_utc=end,
+                           status="running")
         s.add(log)
         s.flush()
         result.log_id = log.id
 
-    for c_start, c_end in month_chunks(start, end):
-        try:
-            df = drop_unclosed(source.rates_range(symbol, timeframe, c_start, c_end), timeframe, end)
-            result.rows_received += len(df)
-            result.rows_added += store_bars(engine, symbol, timeframe, df)
-        except Exception as exc:  # keep going: one bad month must not lose the rest
-            result.errors.append(f"{c_start:%Y-%m}: {exc}")
+    for w_start, w_end in windows:
+        for c_start, c_end in month_chunks(w_start, w_end):
+            try:
+                df = drop_unclosed(source.rates_range(symbol, timeframe, c_start, c_end), timeframe, end)
+                result.rows_received += len(df)
+                result.rows_added += store_bars(engine, symbol, timeframe, df)
+            except Exception as exc:  # keep going: one bad month must not lose the rest
+                result.errors.append(f"{c_start:%Y-%m}: {exc}")
+
+    first_after, _ = stored_range(engine, symbol, timeframe)
+    if first_after is None:
+        result.warnings.append("No bars stored for this timeframe: the broker sent nothing.")
+    elif first_after > want_from + HISTORY_START_TOLERANCE:
+        result.warnings.append(
+            f"History starts {first_after:%Y-%m-%d}, later than history_start {history_start}. The broker sent "
+            "nothing older: check MT5 'Max bars in chart' is Unlimited (then restart MT5), or move "
+            "history_start later."
+        )
 
     with session_scope(engine) as s:
         log = s.get(IngestionLog, result.log_id)
         log.rows_received = result.rows_received
         log.rows_added = result.rows_added
         log.finished_at = utcnow()
-        log.status = "ok" if result.ok else "failed"
-        log.message = "; ".join(result.errors) or None
+        log.status = "failed" if result.errors else ("warning" if result.warnings else "ok")
+        log.message = "; ".join(result.errors + result.warnings) or None
     return result
 
 

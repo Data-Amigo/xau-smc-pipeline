@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 
 import typer
@@ -67,7 +67,7 @@ def db_upgrade() -> None:
 @data_app.command("pull")
 def data_pull(
     tf: str = typer.Option(None, help="Comma-separated timeframes, e.g. H4,H1,M15,M5. Default: from config."),
-    since: str = typer.Option(None, "--from", help="Start date YYYY-MM-DD for an empty table. Default: config."),
+    since: str = typer.Option(None, "--from", help="Start date YYYY-MM-DD. Default: data.history_start in config."),
 ) -> None:
     """Pull closed bars from the running MT5 terminal into the database."""
     from xau.data.ingest import pull_timeframe
@@ -90,10 +90,12 @@ def data_pull(
         failed = False
         for t in _tfs(tf):
             r = pull_timeframe(client, engine, cfg.instrument.symbol, t, start, cfg.data.overlap_bars)
-            status = "ok" if r.ok else "FAILED"
+            status = "FAILED" if not r.ok else ("warning" if r.warnings else "ok")
             typer.echo(f"  {t:>4}: received {r.rows_received:>8,}, new {r.rows_added:>8,}  [{status}]")
             for e in r.errors:
                 typer.secho(f"        {e}", fg=typer.colors.RED)
+            for w in r.warnings:
+                typer.secho(f"        {w}", fg=typer.colors.YELLOW)
             failed |= not r.ok
     finally:
         client.shutdown()
@@ -113,10 +115,13 @@ def data_check(tf: str = typer.Option(None, help="Comma-separated timeframes. De
     engine = get_engine()
     symbol = cfg.instrument.symbol
     tfs = _tfs(tf)
-    m5 = load_bars(engine, symbol, "M5") if "H1" in tfs else None
+    # Only the data we use: rows older than history_start stay stored (raw) but are not checked.
+    start = datetime.combine(cfg.data.history_start, time.min, tzinfo=UTC)
+    typer.echo(f"Checking bars from {start:%Y-%m-%d} (data.history_start) onward.")
+    m5 = load_bars(engine, symbol, "M5", start=start) if "H1" in tfs else None
     all_ok = True
     for t in tfs:
-        df = m5 if (t == "M5" and m5 is not None) else load_bars(engine, symbol, t)
+        df = m5 if (t == "M5" and m5 is not None) else load_bars(engine, symbol, t, start=start)
         rep = run_checks(df, symbol, t, cfg.quality, m5=m5)
         all_ok &= rep.passed
         colour = typer.colors.GREEN if rep.passed else typer.colors.RED
@@ -134,6 +139,54 @@ def data_check(tf: str = typer.Option(None, help="Comma-separated timeframes. De
             log.quality = rep.to_dict()
     typer.echo("\nAll critical checks passed." if all_ok else "\nSome critical checks failed: see above.")
     raise typer.Exit(code=0 if all_ok else 1)
+
+
+@app.command("scan")
+def scan_cmd(
+    tf: str = typer.Option("M15,M5", help="Comma-separated timeframes."),
+    since: str = typer.Option(None, "--from", help="Start date YYYY-MM-DD. Default: data.history_start."),
+    until: str = typer.Option(None, "--to", help="End date YYYY-MM-DD (exclusive). Default: latest bar."),
+) -> None:
+    """Run the detectors (ATR, sessions, swings, liquidity pools, sweeps) on stored bars.
+    Prints a summary and writes every sweep to data_out/ as CSV, to check against the MT5 chart."""
+    import pandas as pd
+
+    from xau.data.ingest import load_bars
+    from xau.db.session import get_engine
+    from xau.engine.scan import scan
+
+    cfg = get_config()
+    engine = get_engine()
+    start = datetime.combine(date.fromisoformat(since) if since else cfg.data.history_start, time.min, tzinfo=UTC)
+    end = datetime.combine(date.fromisoformat(until), time.min, tzinfo=UTC) if until else None
+    warmup = start - pd.Timedelta(days=7)          # ATR and swings need history before the first reported day
+    out_dir = REPO_ROOT / "data_out"
+    out_dir.mkdir(exist_ok=True)
+    for t in _tfs(tf):
+        bars = load_bars(engine, cfg.instrument.symbol, t, start=warmup, end=end)
+        if bars.empty:
+            typer.secho(f"{t}: no bars stored. Run `xau data pull`.", fg=typer.colors.YELLOW)
+            continue
+        res = scan(bars, t, cfg)
+        pools = res.pools[res.pools["known_at"] >= pd.Timestamp(start)]
+        sweeps = res.sweeps[res.sweeps["time_utc"] >= pd.Timestamp(start)]
+        typer.secho(f"\n{t}: {len(bars):,} bars, {len(res.swings):,} swings, {len(pools):,} liquidity pools, "
+                    f"{len(sweeps):,} sweeps", bold=True)
+        table = (pools.groupby(["kind", "outcome"]).size().unstack(fill_value=0)
+                 .reindex(columns=["swept", "broken", "overrun", "expired", "open"], fill_value=0))
+        typer.echo(table.to_string())
+        if not sweeps.empty:
+            by_session = sweeps["session"].fillna("outside").value_counts().to_dict()
+            typer.echo("Sweeps by session: " + ", ".join(f"{k} {v:,}" for k, v in by_session.items()))
+            name = f"sweeps_{t}_{start:%Y%m%d}_{(end or bars['time_utc'].iloc[-1]):%Y%m%d}.csv"
+            cols = ["time_eat", "time_utc", "session", "kind", "direction", "level", "extreme", "close",
+                    "depth", "atr_ref", "depth_atr"]
+            csv = sweeps[cols].copy()
+            csv["time_eat"] = csv["time_eat"].dt.strftime("%Y-%m-%d %H:%M")
+            csv["time_utc"] = csv["time_utc"].dt.strftime("%Y-%m-%d %H:%M")
+            csv.round({"depth": 3, "atr_ref": 3, "depth_atr": 3}).to_csv(out_dir / name, index=False)
+            typer.echo(f"Saved {out_dir / name}")
+    typer.echo("\nMT5 charts on Exness show server time = UTC: use the time_utc column to find a candle.")
 
 
 @data_app.command("summary")

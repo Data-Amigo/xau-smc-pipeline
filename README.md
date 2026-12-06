@@ -25,7 +25,9 @@ cd xau-smc-pipeline
 py -3.11 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-copy .env.example .env          # then edit DATABASE_URL (and MT5_TERMINAL_PATH if needed)
+# one-time: creates .env only if it does not exist yet (never overwrites your edits)
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# then edit .env: DATABASE_URL (and MT5_TERMINAL_PATH if needed)
 ```
 
 Create the database once (psql or pgAdmin):
@@ -34,17 +36,26 @@ Create the database once (psql or pgAdmin):
 CREATE DATABASE xau;
 ```
 
-Then:
+Then (and every time you work on the project, after activating `.venv`):
 
 ```powershell
 xau config check                # validates config + .env
 xau db upgrade                  # creates the tables
-xau data pull                   # MT5 must be open; pulls H4, H1, M15, M5 from 2020-01-01
-xau data check                  # 8 quality checks, results saved to ingestion_log
+xau data pull                   # MT5 must be open; pulls H4, H1, M15, M5 from data.history_start (2021-09-01)
+xau data check                  # 8 quality checks on bars from history_start, saved to ingestion_log
 xau data summary                # bars stored per timeframe
+xau scan --from 2024-01-01      # detectors on M15 + M5: swings, liquidity pools, sweeps -> data_out/*.csv
 ```
 
-`xau data pull` is safe to run any time: it only adds bars it doesn't have yet.
+`xau data pull` is safe to run any time: it only adds bars it doesn't have yet. If stored history starts later
+than `history_start` (for example while MT5's "Max bars in chart" was limited), the next pull fills in the older
+months, and it warns if the broker has nothing older.
+
+Run all project commands from inside the `xau-smc-pipeline` folder (that's where `.env` and `config/` live).
+
+MT5 setting: Tools → Options → Charts → **Max bars in chart = Unlimited**, then close and reopen MT5. With the
+default (100,000) Python only receives the last 100,000 bars per timeframe. `python scripts/diag_history.py`
+shows the setting MT5 is actually using and how deep the history goes.
 
 ## Tests
 

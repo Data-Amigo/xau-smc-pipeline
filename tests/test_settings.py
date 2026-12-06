@@ -60,3 +60,15 @@ def test_typo_in_section_rejected(cfg):
     d["acount"] = d.pop("account")
     with pytest.raises(ValidationError):
         StrategyConfig.model_validate(d)
+
+
+def test_build_period_cannot_start_before_history_start(cfg):
+    d = raw(cfg)
+    d["testing"]["build_period"] = ["2020-01-01", "2024-12-31"]
+    with pytest.raises(ValidationError, match="before data.history_start"):
+        StrategyConfig.model_validate(d)
+
+
+def test_data_window_matches_broker_history(cfg):
+    assert str(cfg.data.history_start) == "2021-09-01"
+    assert cfg.testing["build_period"][0] == "2021-09-01"

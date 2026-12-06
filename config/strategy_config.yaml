@@ -30,7 +30,7 @@ risk_limits:
 
 data:
   timeframes: [H4, H1, M15, M5]
-  history_start: "2020-01-01"
+  history_start: "2021-09-01"  # Exness has real intraday XAUUSDm prices only from mid-Aug 2021 (one bar a day before)
   chunk: month               # one request per month per timeframe
   overlap_bars: 3            # re-read the last few bars on incremental pulls
 
@@ -45,11 +45,11 @@ quality:
   completeness_min_ratio: 0.8      # a trading day needs >= 80% of the typical bar count
   expected_weekly_open_hours_utc: [21, 22, 23]   # gold reopens Sunday ~22:00-23:00 UTC
 
-sessions_gmt:                # engine works in GMT; EAT = GMT + 3
-  asian_range: ["00:00", "06:00"]   # 03:00-09:00 EAT
-  london: ["07:00", "10:00"]        # 10:00-13:00 EAT (US/UK winter)
-  new_york: ["12:00", "15:00"]      # 15:00-18:00 EAT (US/UK winter)
-  dst_shift: true                   # London/NY move 1h earlier in US/UK summer
+sessions:                    # each window in its own market's local clock, so daylight saving follows the real calendar
+  asian_range: {tz: UTC, start: "00:00", end: "06:00"}               # 03:00-09:00 EAT all year
+  london: {tz: Europe/London, start: "07:00", end: "10:00"}          # 10:00-13:00 EAT in UK winter, 09:00-12:00 in summer
+  new_york: {tz: America/New_York, start: "07:00", end: "10:00"}     # 15:00-18:00 EAT in US winter, 14:00-17:00 in summer
+  # Trading day = the broker day, 00:00-24:00 GMT (03:00 EAT). Sunday-evening bars count toward Monday.
 
 definitions:
   atr_period: 14
@@ -61,6 +61,7 @@ definitions:
   displacement_body_atr: 1.2
   fvg_min_atr: 0.1
   premium_discount_split: 0.5
+  pool_lookback_bars: 96       # an unswept swing stays a liquidity pool this many candles (96 = 1 day on M15, 8 h on M5)
 
 strategies:
   A1: {enabled: true, bias_tf: H4, entry_tf: M15, entry: mss_close, require_discount: true}
@@ -80,7 +81,7 @@ execution:
   same_bar_stop_and_target: stop_first
 
 testing:
-  build_period: ["2020-01-01", "2024-12-31"]
+  build_period: ["2021-09-01", "2024-12-31"]   # must not start before data.history_start
   holdout_period: ["2025-01-01", "today"]
   random_baseline_runs: 1000
   pass_criteria:
