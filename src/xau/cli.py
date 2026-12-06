@@ -381,6 +381,106 @@ def backtest_cmd(
     typer.echo(f"\nSaved trades CSVs and {img}")
 
 
+@app.command("study")
+def study_cmd(
+    tf: str = typer.Option("M15,H1", help="Comma-separated timeframes to study."),
+    period: str = typer.Option("build", help="build (default) | holdout | all"),
+    open_holdout: bool = typer.Option(False, "--open-holdout", help="Only once rules are frozen."),
+) -> None:
+    """Signal study for Strategy D breakouts: no stops, no targets, no costs. How far price moves in
+    the break direction after 15m ... 4h and by the session end, the edge ratio (MFE / MAE), and the
+    same for random candles. Saves per-signal data, a summary and a chart to data_out/study/."""
+    import pandas as pd
+
+    from xau.backtest.runner import HoldoutLocked, period_bounds
+    from xau.charts import plot_signal_study
+    from xau.data.ingest import load_bars
+    from xau.data.quality import infer_point
+    from xau.db.session import get_engine
+    from xau.engine.scan import scan
+    from xau.engine.sessions import window_end_index
+    from xau.research.signal_study import (
+        GROUPS,
+        breakdowns,
+        cost_hurdle_atr,
+        excursion_percentiles,
+        measure,
+        random_signals,
+        summarize,
+    )
+    from xau.settings import TIMEFRAME_MINUTES
+    from xau.strategy.candidates import breakout_candidates
+
+    cfg = get_config()
+    try:
+        start, end = period_bounds(cfg, period, open_holdout)
+    except HoldoutLocked as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
+    engine = get_engine()
+    sym = cfg.instrument.symbol
+    base = cfg.strategies["D1"]                      # widest set: body >= 0.8 ATR; D2 / D3 show as body groups
+    h4 = load_bars(engine, sym, "H4", start=start - pd.Timedelta(days=60), end=end + pd.Timedelta(days=3))
+    out_dir = REPO_ROOT / "data_out" / "study"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    typer.secho(f"Signal study · Strategy D breakouts · {period} {start:%Y-%m-%d} -> {end:%Y-%m-%d} · "
+                "no stops, targets or costs", bold=True)
+    labels = {"15": "15m", "30": "30m", "60": "1h", "120": "2h", "240": "4h", "session_end": "session end"}
+    for t in _tfs(tf):
+        bars = load_bars(engine, sym, t, start=start - pd.Timedelta(days=7), end=end + pd.Timedelta(days=3))
+        if bars.empty:
+            typer.secho(f"{t}: no bars stored. Run `xau data pull`.", fg=typer.colors.YELLOW)
+            continue
+        res = scan(bars, t, cfg, h4=h4)
+        ends = window_end_index(res.bars["time_utc"], cfg.sessions.new_york)
+        bo = res.breakouts[(res.breakouts["time_utc"] >= start) & (res.breakouts["time_utc"] <= end)]
+        sig = breakout_candidates(bo, base).reset_index(drop=True)
+        mins = TIMEFRAME_MINUTES[t]
+        moves = measure(res.bars, sig["idx"].to_numpy(), np.where(sig["direction"] == "bullish", 1.0, -1.0), mins, ends)
+        ridx, rdir = random_signals(res.bars, start, end, ends)
+        rmoves = measure(res.bars, ridx, rdir, mins, ends)
+        s_sum, r_sum = summarize(moves), summarize(rmoves)
+        hurdle = cost_hurdle_atr(res.bars, sig["idx"].to_numpy(), infer_point(res.bars), cfg.costs.spread_usd,
+                                 cfg.costs.slippage_usd)
+        typer.secho(f"\n{t}: {len(sig):,} breakout signals (London/NY, body >= {base['break_body_atr']} ATR, "
+                    f"within {base.get('max_entry_beyond_atr', 1.0)} ATR of the level) vs {len(ridx):,} random candles",
+                    bold=True)
+        typer.echo(f"  cost hurdle: a round trip costs about {hurdle:.2f} ATR; a tradeable edge must move more than that")
+        table = pd.DataFrame({
+            "after": [labels.get(h, h) for h in s_sum["horizon"]],
+            "signals": s_sum["n"],
+            "avg move ATR": s_sum["avg_move_atr"].map("{:+.3f}".format),
+            "95% interval": [f"{a:+.3f} to {b:+.3f}" for a, b in zip(s_sum["ci_low"], s_sum["ci_high"], strict=True)],
+            "% in profit": s_sum["pct_positive"].map("{:.0%}".format),
+            "MFE": s_sum["avg_mfe_atr"].map("{:.2f}".format),
+            "MAE": s_sum["avg_mae_atr"].map("{:.2f}".format),
+            "edge ratio": s_sum["edge_ratio"].map("{:.2f}".format),
+            "random move": r_sum.set_index("horizon").reindex(s_sum["horizon"])["avg_move_atr"].map(
+                "{:+.3f}".format).to_numpy(),
+            "random edge": r_sum.set_index("horizon").reindex(s_sum["horizon"])["edge_ratio"].map(
+                "{:.2f}".format).to_numpy(),
+        })
+        typer.echo(table.to_string(index=False))
+        keys = [h for h in ("60", "240", "session_end") if f"move_{h}" in moves]
+        for col, groups in breakdowns(sig, moves, keys).items():
+            txt = []
+            for _, g in groups.iterrows():
+                parts = ", ".join(f"{labels.get(h, h)} {g[f'move_{h}']:+.2f}/{g[f'edge_{h}']:.2f}" for h in keys)
+                txt.append(f"{g[col]} ({int(g['n'])}): {parts}")
+            typer.echo(f"  by {GROUPS[col]} [move ATR / edge ratio]: " + " · ".join(txt))
+        pct = excursion_percentiles(moves)
+        typer.echo("  where moves end by session end, all signals (ATR): " + " · ".join(
+            f"{p}: against {a:.2f} / for {f:.2f}" for p, a, f in zip(pct["percentile"], pct["mae_atr"], pct["mfe_atr"],
+                                                                    strict=True)))
+        pd.concat([sig, moves.drop(columns=["idx"])], axis=1).to_csv(out_dir / f"signals_{t}_{period}.csv", index=False)
+        pd.concat([s_sum.assign(kind="signal"), r_sum.assign(kind="random")]).to_csv(
+            out_dir / f"summary_{t}_{period}.csv", index=False)
+        img = plot_signal_study(s_sum, r_sum, out_dir / f"study_{t}_{period}.png",
+                                f"Strategy D breakouts · {t} · {period} {start:%b %Y} - {end:%b %Y}", hurdle)
+        typer.echo(f"  saved per-signal CSV, summary and {img.name}")
+    typer.echo("\nNo rules change here. Stops and targets get chosen from ALL signals' moves, never the winners alone.")
+
+
 @data_app.command("summary")
 def data_summary() -> None:
     """Show how many bars are stored per timeframe."""

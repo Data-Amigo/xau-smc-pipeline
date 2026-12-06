@@ -166,3 +166,46 @@ def plot_equity_r(curves: dict[str, pd.DataFrame], out_path: Path, title: str) -
     fig.savefig(out_path, facecolor="white")
     plt.close(fig)
     return out_path
+
+
+def plot_signal_study(signal: pd.DataFrame, random: pd.DataFrame, out_path: Path, title: str,
+                      hurdle_atr: float | None = None) -> Path:
+    """Two panels over time since the signal: edge ratio, and average move with its 95% interval,
+    for the signal and for random candles."""
+    labels = {"15": "15m", "30": "30m", "60": "1h", "120": "2h", "240": "4h", "session_end": "session end"}
+    keys = [h for h in signal["horizon"] if h in set(random["horizon"])]
+    x = np.arange(len(keys))
+    s = signal.set_index("horizon").loc[keys]
+    r = random.set_index("horizon").loc[keys]
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.6), dpi=110)
+    for ax in (a1, a2):
+        ax.grid(True, color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        for sp in ("left", "bottom"):
+            ax.spines[sp].set_color(MUTED)
+        ax.set_xticks(x)
+        ax.set_xticklabels([labels.get(k, k) for k in keys], color=MUTED, fontsize=9)
+        ax.tick_params(axis="y", colors=MUTED, labelsize=9)
+    a1.axhline(1.0, color=MUTED, linewidth=1)
+    a1.plot(x, s["edge_ratio"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label="Breakout signals")
+    a1.plot(x, r["edge_ratio"], color=MUTED, linewidth=2, marker="o", markersize=5, label="Random candles")
+    a1.set_title("Edge ratio (MFE / MAE)", loc="left", color=INK, fontsize=11)
+    a1.legend(frameon=False, fontsize=9)
+    a2.axhline(0.0, color=MUTED, linewidth=1)
+    a2.fill_between(x, s["ci_low"], s["ci_high"], color=SERIES[0], alpha=0.15, linewidth=0)
+    a2.plot(x, s["avg_move_atr"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label="Breakout signals")
+    a2.plot(x, r["avg_move_atr"], color=MUTED, linewidth=2, marker="o", markersize=5, label="Random candles")
+    if hurdle_atr is not None and np.isfinite(hurdle_atr):
+        a2.axhline(hurdle_atr, color=DOWN, linewidth=1.2, linestyle="--")
+        a2.annotate(f"cost hurdle {hurdle_atr:.2f} ATR", (x[-1], hurdle_atr), xytext=(0, 4),
+                    textcoords="offset points", ha="right", color=DOWN, fontsize=9)
+    a2.set_title("Average move in the signal direction (ATR, 95% interval)", loc="left", color=INK, fontsize=11)
+    a2.legend(frameon=False, fontsize=9, loc="lower left")
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
