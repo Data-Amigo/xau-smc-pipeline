@@ -146,11 +146,14 @@ def scan_cmd(
     tf: str = typer.Option("M15,M5", help="Comma-separated timeframes."),
     since: str = typer.Option(None, "--from", help="Start date YYYY-MM-DD. Default: data.history_start."),
     until: str = typer.Option(None, "--to", help="End date YYYY-MM-DD (exclusive). Default: latest bar."),
+    charts: int = typer.Option(0, help="Also save this many chart images of confirmed setups per timeframe."),
 ) -> None:
-    """Run the detectors (ATR, sessions, swings, liquidity pools, sweeps) on stored bars.
-    Prints a summary and writes every sweep to data_out/ as CSV, to check against the MT5 chart."""
+    """Run every detector on stored bars: liquidity pools, sweeps, MSS with displacement, FVGs, H4 bias.
+    Prints a summary, writes one row per sweep (with how far it got) to data_out/ as CSV and,
+    with --charts N, chart images of N confirmed setups spread across the period."""
     import pandas as pd
 
+    from xau.charts import pick_for_review, plot_setup
     from xau.data.ingest import load_bars
     from xau.db.session import get_engine
     from xau.engine.scan import scan
@@ -160,6 +163,9 @@ def scan_cmd(
     start = datetime.combine(date.fromisoformat(since) if since else cfg.data.history_start, time.min, tzinfo=UTC)
     end = datetime.combine(date.fromisoformat(until), time.min, tzinfo=UTC) if until else None
     warmup = start - pd.Timedelta(days=7)          # ATR and swings need history before the first reported day
+    h4 = load_bars(engine, cfg.instrument.symbol, "H4", start=start - pd.Timedelta(days=60), end=end)
+    if h4.empty:
+        typer.secho("No H4 bars stored: H4 bias and premium/discount will be blank.", fg=typer.colors.YELLOW)
     out_dir = REPO_ROOT / "data_out"
     out_dir.mkdir(exist_ok=True)
     for t in _tfs(tf):
@@ -167,26 +173,111 @@ def scan_cmd(
         if bars.empty:
             typer.secho(f"{t}: no bars stored. Run `xau data pull`.", fg=typer.colors.YELLOW)
             continue
-        res = scan(bars, t, cfg)
+        res = scan(bars, t, cfg, h4=h4)
         pools = res.pools[res.pools["known_at"] >= pd.Timestamp(start)]
-        sweeps = res.sweeps[res.sweeps["time_utc"] >= pd.Timestamp(start)]
+        setups = res.setups[res.setups["sweep_time_utc"] >= pd.Timestamp(start)] if not res.setups.empty else res.setups
         typer.secho(f"\n{t}: {len(bars):,} bars, {len(res.swings):,} swings, {len(pools):,} liquidity pools, "
-                    f"{len(sweeps):,} sweeps", bold=True)
+                    f"{len(setups):,} sweeps", bold=True)
         table = (pools.groupby(["kind", "outcome"]).size().unstack(fill_value=0)
                  .reindex(columns=["swept", "broken", "overrun", "expired", "open"], fill_value=0))
         typer.echo(table.to_string())
-        if not sweeps.empty:
-            by_session = sweeps["session"].fillna("outside").value_counts().to_dict()
-            typer.echo("Sweeps by session: " + ", ".join(f"{k} {v:,}" for k, v in by_session.items()))
-            name = f"sweeps_{t}_{start:%Y%m%d}_{(end or bars['time_utc'].iloc[-1]):%Y%m%d}.csv"
-            cols = ["time_eat", "time_utc", "session", "kind", "direction", "level", "extreme", "close",
-                    "depth", "atr_ref", "depth_atr"]
-            csv = sweeps[cols].copy()
-            csv["time_eat"] = csv["time_eat"].dt.strftime("%Y-%m-%d %H:%M")
-            csv["time_utc"] = csv["time_utc"].dt.strftime("%Y-%m-%d %H:%M")
-            csv.round({"depth": 3, "atr_ref": 3, "depth_atr": 3}).to_csv(out_dir / name, index=False)
-            typer.echo(f"Saved {out_dir / name}")
-    typer.echo("\nMT5 charts on Exness show server time = UTC: use the time_utc column to find a candle.")
+        if setups.empty:
+            continue
+        status = setups["status"].value_counts()
+        confirmed = setups[setups["status"] == "confirmed"]
+        typer.echo("What happened after each sweep: " + ", ".join(f"{k} {v:,}" for k, v in status.items()))
+        typer.echo(f"Confirmed setups: {len(confirmed):,} ({confirmed['fvg_mid'].notna().sum():,} left an FVG); "
+                   "in London/New York: "
+                   f"{confirmed['mss_session'].isin(['london', 'new_york']).sum():,}")
+        last = end or bars["time_utc"].iloc[-1]
+        name = f"setups_{t}_{start:%Y%m%d}_{last:%Y%m%d}.csv"
+        csv = setups.drop(columns=["sweep_id", "sweep_idx", "sweep_origin_time", "mss_swing_idx", "mss_idx",
+                                   "disp_idx", "fvg_known_idx", "final_idx", "mss_known_at"], errors="ignore").copy()
+        for col in ("sweep_time_eat", "sweep_time_utc", "mss_time_eat"):
+            csv[col] = pd.to_datetime(csv[col]).dt.strftime("%Y-%m-%d %H:%M")
+        csv.round(3).to_csv(out_dir / name, index=False)
+        typer.echo(f"Saved {out_dir / name}")
+        if charts:
+            chart_dir = out_dir / "charts"
+            picks = pick_for_review(setups, charts)
+            for _, row in picks.iterrows():
+                when = pd.Timestamp(row["sweep_time_utc"])
+                plot_setup(res.bars, row, chart_dir / f"{t}_{when:%Y%m%d_%H%M}_{row['sweep_kind']}.png", t)
+            typer.echo(f"Saved {len(picks)} chart(s) to {chart_dir}")
+    typer.echo("\nMT5 charts on Exness show server time = UTC: use the sweep_time_utc column to find a candle.")
+
+
+@app.command("funnel")
+def funnel_cmd(
+    since: str = typer.Option(None, "--from", help="Start date YYYY-MM-DD. Default: data.history_start."),
+    until: str = typer.Option(None, "--to", help="End date YYYY-MM-DD (exclusive). Default: latest bar."),
+) -> None:
+    """How many trade candidates each strategy gets per month, under the spec rules and under each
+    candidate relaxation. Counts only: no trade results are computed, so choosing rules here cannot
+    be shaped by profit and loss."""
+    import pandas as pd
+
+    from xau.data.ingest import load_bars
+    from xau.db.session import get_engine
+    from xau.engine.scan import scan
+    from xau.strategy.candidates import VARIANT_TIMEFRAME, Rules, candidates, monthly_counts
+
+    cfg = get_config()
+    engine = get_engine()
+    start = datetime.combine(date.fromisoformat(since) if since else cfg.data.history_start, time.min, tzinfo=UTC)
+    end = datetime.combine(date.fromisoformat(until), time.min, tzinfo=UTC) if until else None
+    sym = cfg.instrument.symbol
+    h4 = load_bars(engine, sym, "H4", start=start - pd.Timedelta(days=60), end=end)
+    bars = {t: load_bars(engine, sym, t, start=start - pd.Timedelta(days=7), end=end) for t in ("M15", "M5")}
+    if any(b.empty for b in bars.values()) or h4.empty:
+        typer.secho("Need M15, M5 and H4 bars. Run `xau data pull`.", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    last = min(b["time_utc"].iloc[-1] for b in bars.values())
+    t0, t1 = pd.Timestamp(start), pd.Timestamp(last)
+    n_months = len(pd.period_range(t0.tz_convert(None), t1.tz_convert(None), freq="M"))
+
+    buffers = {"wick": cfg.definitions.invalidation_buffer_atr, "stop": 0.2}
+    typer.echo("Scanning (twice per timeframe, once per invalidation rule)...")
+    setups = {}
+    for key, buf in buffers.items():
+        for t, b in bars.items():
+            res = scan(b, t, cfg, h4=h4, invalidation_buffer_atr=buf)
+            s_ = res.setups
+            setups[(key, t)] = s_[(s_["sweep_time_utc"] >= t0) & (s_["sweep_time_utc"] <= t1)]
+
+    rule_sets = [
+        ("1 spec", "wick", Rules()),
+        ("2 premium/discount recorded, not required", "wick", Rules(require_location=False)),
+        ("3 cancel only past the stop (0.2 x ATR)", "stop", Rules()),
+        ("4 sweep may be earlier, MSS in London/NY", "wick", Rules(sweep_in_killzone=False)),
+        ("5 all of the above", "stop", Rules(require_location=False, sweep_in_killzone=False)),
+    ]
+    rows, monthly = [], {}
+    for variant, tf_ in VARIANT_TIMEFRAME.items():
+        for label, inv, rules in rule_sets:
+            if variant.startswith("B") and label.startswith("2"):
+                continue                                    # Strategy B has no location rule
+            c = candidates(setups[(inv, tf_)], variant, rules)
+            per = monthly_counts(c, t0, t1)
+            monthly[(variant, label)] = per
+            rows.append({"strategy": variant, "rules": label, "total": len(c),
+                         "per month": round(len(c) / n_months, 1), "per year": round(12 * len(c) / n_months),
+                         "months with 3+": f"{(per >= 3).mean():.0%}"})
+    table = pd.DataFrame(rows)
+    typer.secho(f"\nTrade candidates {t0:%Y-%m-%d} -> {t1:%Y-%m-%d} ({n_months} months). "
+                "Counts only, no results.", bold=True)
+    typer.echo("Target: 3-4 a month (36-48 a year).\n")
+    typer.echo(table.to_string(index=False))
+
+    by_year = pd.DataFrame({f"{v} ({lbl[0]})": per.groupby(per.index.year).sum()
+                            for (v, lbl), per in monthly.items() if lbl[0] in ("1", "5")})
+    typer.echo("\nPer calendar year (rule set 1 = spec, 5 = all relaxations):")
+    typer.echo(by_year.T.to_string())
+    out = REPO_ROOT / "data_out" / "funnel_months.csv"
+    out.parent.mkdir(exist_ok=True)
+    pd.DataFrame({f"{v} | {lbl}": per for (v, lbl), per in monthly.items()}).to_csv(out)
+    typer.echo(f"\nMonthly counts saved to {out}")
+    typer.echo("Not applied yet: high-impact news filter, stop-distance skip (0.5-3 x ATR); both remove a few more.")
 
 
 @data_app.command("summary")

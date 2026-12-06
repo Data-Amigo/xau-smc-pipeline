@@ -129,6 +129,7 @@ class Definitions(_Strict):
     fvg_min_atr: float = Field(ge=0)
     premium_discount_split: float = Field(gt=0, lt=1)
     pool_lookback_bars: int = Field(ge=1)
+    invalidation_buffer_atr: float = Field(default=0.0, ge=0)
 
     @field_validator("swing_n")
     @classmethod

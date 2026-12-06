@@ -18,7 +18,8 @@ dependencies = [
     "pydantic-settings>=2.2",
     "PyYAML>=6.0",
     "typer>=0.12",
-    "tzdata>=2024.1",   # time-zone database; Windows has none built in (sessions use Europe/London, America/New_York)
+    "tzdata>=2024.1",
+    "matplotlib>=3.8",  # setup chart images (review now, forward-test record later)   # time-zone database; Windows has none built in (sessions use Europe/London, America/New_York)
 ]
 
 [project.optional-dependencies]

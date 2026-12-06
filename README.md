@@ -44,7 +44,8 @@ xau db upgrade                  # creates the tables
 xau data pull                   # MT5 must be open; pulls H4, H1, M15, M5 from data.history_start (2021-09-01)
 xau data check                  # 8 quality checks on bars from history_start, saved to ingestion_log
 xau data summary                # bars stored per timeframe
-xau scan --from 2024-01-01      # detectors on M15 + M5: swings, liquidity pools, sweeps -> data_out/*.csv
+xau scan --from 2024-01-01 --charts 10   # all detectors on M15 + M5 -> data_out/setups_*.csv + 10 chart images
+xau funnel                      # trade candidates per strategy per month, spec rules vs relaxations (counts only)
 ```
 
 `xau data pull` is safe to run any time: it only adds bars it doesn't have yet. If stored history starts later

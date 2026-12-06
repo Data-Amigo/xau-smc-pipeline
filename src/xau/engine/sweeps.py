@@ -27,7 +27,7 @@ import pandas as pd
 EDGE_TOLERANCE = 1e-6
 
 SWEEP_COLUMNS = [
-    "pool_id", "kind", "side", "direction", "level", "idx", "time_utc", "known_at",
+    "pool_id", "kind", "side", "direction", "level", "origin_time", "idx", "time_utc", "known_at",
     "extreme", "close", "depth", "atr_ref", "depth_atr",
 ]
 
@@ -78,7 +78,8 @@ def resolve_pools(df: pd.DataFrame, pools: pd.DataFrame, atr_prev: np.ndarray, *
         sweeps.append({
             "pool_id": p.pool_id, "kind": p.kind, "side": p.side,
             "direction": "bearish" if p.side == "high" else "bullish",
-            "level": level, "idx": i, "time_utc": times.iloc[i], "known_at": times.iloc[i] + tf,
+            "level": level, "origin_time": p.origin_time,
+            "idx": i, "time_utc": times.iloc[i], "known_at": times.iloc[i] + tf,
             "extreme": extreme, "close": close[i], "depth": excursion[off], "atr_ref": ruler[off],
             "depth_atr": excursion[off] / ruler[off],
         })
