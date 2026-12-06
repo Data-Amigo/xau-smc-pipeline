@@ -130,6 +130,8 @@ class Definitions(_Strict):
     premium_discount_split: float = Field(gt=0, lt=1)
     pool_lookback_bars: int = Field(ge=1)
     invalidation_buffer_atr: float = Field(default=0.0, ge=0)
+    round_number_step: float = Field(default=10.0, gt=0)
+    round_number_rearm_candles: int = Field(default=8, ge=1)
 
     @field_validator("swing_n")
     @classmethod
@@ -172,7 +174,7 @@ class StrategyConfig(BaseModel):
     @field_validator("strategies")
     @classmethod
     def _known_variants(cls, v: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        unknown = set(v) - {"A1", "A2", "B1", "B2"}
+        unknown = set(v) - {"A1", "A2", "B1", "B2", "D1", "D2", "D3"}
         if unknown:
             raise ValueError(f"unknown strategy variants: {sorted(unknown)}")
         return v

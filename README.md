@@ -46,6 +46,7 @@ xau data check                  # 8 quality checks on bars from history_start, s
 xau data summary                # bars stored per timeframe
 xau scan --from 2024-01-01 --charts 10   # all detectors on M15 + M5 -> data_out/setups_*.csv + 10 chart images
 xau funnel                      # trade candidates per strategy per month, spec rules vs relaxations (counts only)
+xau backtest                    # D1-D3 on the build period (or --variant A1): R, $ per sizing mode, random baseline
 ```
 
 `xau data pull` is safe to run any time: it only adds bars it doesn't have yet. If stored history starts later

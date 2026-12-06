@@ -15,7 +15,8 @@ def test_repo_config_is_valid(cfg):
     assert cfg.account.starting_balance == 50
     assert cfg.account.risk_percent == 1.0
     assert cfg.account.sizing_mode == "strict"
-    assert set(cfg.strategies) == {"A1", "A2", "B1", "B2"}
+    assert set(cfg.strategies) == {"A1", "A2", "B1", "B2", "D1", "D2", "D3"}
+    assert [v for v, s in cfg.strategies.items() if s["enabled"]] == ["A1", "D1", "D2", "D3"]
     assert cfg.data.timeframes == ["H4", "H1", "M15", "M5"]
 
 

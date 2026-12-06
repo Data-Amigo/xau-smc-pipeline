@@ -62,13 +62,24 @@ definitions:
   fvg_min_atr: 0.1
   premium_discount_split: 0.5
   invalidation_buffer_atr: 0.0   # setup cancelled when price goes this far past the sweep wick before the MSS (0 = any new extreme)
-  pool_lookback_bars: 96       # an unswept swing stays a liquidity pool this many candles (96 = 1 day on M15, 8 h on M5)
+  pool_lookback_bars: 96
+  round_number_step: 10.0        # round-number liquidity every $10 (where stop orders cluster: Osler 2002/2005)
+  round_number_rearm_candles: 8  # a round level is live again after this many candles clear of it       # an unswept swing stays a liquidity pool this many candles (96 = 1 day on M15, 8 h on M5)
 
 strategies:
-  A1: {enabled: true, bias_tf: H4, entry_tf: M15, entry: mss_close, require_discount: true}
-  A2: {enabled: true, bias_tf: H4, entry_tf: M15, entry: fvg_mid, require_discount: true, limit_expiry_candles: 6}
-  B1: {enabled: true, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: true, limit_expiry_candles: 6, session_exit: true}
-  B2: {enabled: true, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: false, limit_expiry_candles: 6, session_exit: true}
+  # 2026-12-06: premium/discount is recorded on every trade, not required (xau funnel: 0.5 -> 4.0 a month)
+  A1: {enabled: true, bias_tf: H4, entry_tf: M15, entry: mss_close, require_discount: false}
+  # 2026-12-06: A shows no edge on the build period; A2 shelved (worse than random)
+  A2: {enabled: false, bias_tf: H4, entry_tf: M15, entry: fvg_mid, require_discount: false, limit_expiry_candles: 6}
+  # 2026-12-06: Strategy B parked - under 1 candidate a month even with every relaxation
+  B1: {enabled: false, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: true, limit_expiry_candles: 6, session_exit: true}
+  B2: {enabled: false, bias_tf: H4, entry_tf: M5, entry: fvg_mid, levels: [asian_range, prev_day], require_bias: false, limit_expiry_candles: 6, session_exit: true}
+  # Strategy D (2026-12-06): break and continue. A candle closes through a liquidity level in London/NY;
+  # enter in the break direction at the next open. Only the body threshold differs (decided in advance).
+  # H4 bias is recorded, not required. Skip if the entry is over max_entry_beyond_atr past the level.
+  D1: {enabled: true, family: breakout, entry_tf: M15, entry: next_open, break_body_atr: 0.8, max_entry_beyond_atr: 1.0, time_exit: new_york_end}
+  D2: {enabled: true, family: breakout, entry_tf: M15, entry: next_open, break_body_atr: 1.0, max_entry_beyond_atr: 1.0, time_exit: new_york_end}
+  D3: {enabled: true, family: breakout, entry_tf: M15, entry: next_open, break_body_atr: 1.2, max_entry_beyond_atr: 1.0, time_exit: new_york_end}
 
 stops_targets:
   stop_buffer_atr: 0.2

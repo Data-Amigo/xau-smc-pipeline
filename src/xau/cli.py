@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 
+import numpy as np
 import typer
 from sqlalchemy import desc, func, select
 
@@ -220,7 +221,7 @@ def funnel_cmd(
     from xau.data.ingest import load_bars
     from xau.db.session import get_engine
     from xau.engine.scan import scan
-    from xau.strategy.candidates import VARIANT_TIMEFRAME, Rules, candidates, monthly_counts
+    from xau.strategy.candidates import VARIANT_TIMEFRAME, Rules, breakout_candidates, candidates, monthly_counts
 
     cfg = get_config()
     engine = get_engine()
@@ -238,12 +239,15 @@ def funnel_cmd(
 
     buffers = {"wick": cfg.definitions.invalidation_buffer_atr, "stop": 0.2}
     typer.echo("Scanning (twice per timeframe, once per invalidation rule)...")
-    setups = {}
+    setups, breakout_frames = {}, {}
     for key, buf in buffers.items():
         for t, b in bars.items():
             res = scan(b, t, cfg, h4=h4, invalidation_buffer_atr=buf)
             s_ = res.setups
             setups[(key, t)] = s_[(s_["sweep_time_utc"] >= t0) & (s_["sweep_time_utc"] <= t1)]
+            if key == "wick":
+                bo = res.breakouts
+                breakout_frames[t] = bo[(bo["time_utc"] >= t0) & (bo["time_utc"] <= t1)]
 
     rule_sets = [
         ("1 spec", "wick", Rules()),
@@ -253,7 +257,16 @@ def funnel_cmd(
         ("5 all of the above", "stop", Rules(require_location=False, sweep_in_killzone=False)),
     ]
     rows, monthly = [], {}
+    breakouts = breakout_frames
     for variant, tf_ in VARIANT_TIMEFRAME.items():
+        if cfg.strategies.get(variant, {}).get("family") == "breakout":
+            c = breakout_candidates(breakouts[tf_], cfg.strategies[variant])
+            per = monthly_counts(c, t0, t1)
+            monthly[(variant, "1 spec")] = per
+            rows.append({"strategy": variant, "rules": f"1 spec (body >= {cfg.strategies[variant]['break_body_atr']} ATR)",
+                         "total": len(c), "per month": round(len(c) / n_months, 1),
+                         "per year": round(12 * len(c) / n_months), "months with 3+": f"{(per >= 3).mean():.0%}"})
+            continue
         for label, inv, rules in rule_sets:
             if variant.startswith("B") and label.startswith("2"):
                 continue                                    # Strategy B has no location rule
@@ -278,6 +291,94 @@ def funnel_cmd(
     pd.DataFrame({f"{v} | {lbl}": per for (v, lbl), per in monthly.items()}).to_csv(out)
     typer.echo(f"\nMonthly counts saved to {out}")
     typer.echo("Not applied yet: high-impact news filter, stop-distance skip (0.5-3 x ATR); both remove a few more.")
+
+
+@app.command("backtest")
+def backtest_cmd(
+    variant: str = typer.Option("D1,D2,D3", help="Comma-separated variants (enabled ones in config)."),
+    period: str = typer.Option("build", help="build (default) | holdout | all"),
+    open_holdout: bool = typer.Option(False, "--open-holdout", help="Spend the holdout: only once rules are frozen."),
+    runs: int = typer.Option(None, help="Random baseline runs. Default: testing.random_baseline_runs."),
+    no_store: bool = typer.Option(False, "--no-store", help="Do not save the run to the database."),
+) -> None:
+    """Backtest the strategy variants: trades in R, dollars on the configured account under each sizing
+    mode, the random-entry baseline and the spec pass criteria. Saves the run to the database,
+    trades to data_out/backtest/*.csv and the equity curve as an image."""
+    from xau.backtest.runner import HoldoutLocked, period_bounds, run_backtest
+    from xau.charts import plot_equity_r
+    from xau.db.session import get_engine
+
+    cfg = get_config()
+    names = [v.strip().upper() for v in variant.split(",") if v.strip()]
+    off = [v for v in names if not cfg.strategies.get(v, {}).get("enabled", False)]
+    if off:
+        typer.secho(f"Not enabled in config: {', '.join(off)} (Strategy B is parked).", fg=typer.colors.RED)
+        raise typer.Exit(1)
+    try:
+        period_bounds(cfg, period, open_holdout)
+    except HoldoutLocked as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Running {', '.join(names)} on the {period} period (scan + {runs or cfg.testing['random_baseline_runs']}"
+               " random runs per variant; a few minutes)...")
+    try:
+        res = run_backtest(cfg, get_engine(), names, period, open_holdout, runs, REPO_ROOT, store=not no_store)
+    except HoldoutLocked as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
+
+    acc = cfg.account
+    risk = f"{acc.risk_percent}%" if acc.risk_mode == "percent" else f"${acc.risk_fixed_usd}"
+    spread = "from data" if cfg.costs.spread_usd == "from_data" else f"${cfg.costs.spread_usd}"
+    typer.secho(f"\nBacktest · {period} {res.start:%Y-%m-%d} -> {res.end:%Y-%m-%d} ({res.months} months) · "
+                f"${acc.starting_balance:g} at {risk} · spread {spread}, slippage ${cfg.costs.slippage_usd}", bold=True)
+    out_dir = REPO_ROOT / "data_out" / "backtest"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for vr in res.variants:
+        m = vr.metrics
+        typer.secho(f"\n{vr.variant}: {m['candidates']} candidates -> {m['trades']} trades "
+                    f"({m['per_month']}/month)" + (f"  [run {vr.run_id}]" if vr.run_id else ""), bold=True)
+        if m["skipped"]:
+            typer.echo("  not taken: " + ", ".join(f"{k} {v}" for k, v in m["skipped"].items()))
+        if not m["trades"]:
+            continue
+        pf = m["profit_factor"]
+        typer.echo(f"  win rate {m['win_rate']:.0%} · avg win {m['avg_win_r']:+.2f}R · avg loss {m['avg_loss_r']:+.2f}R"
+                   f" · expectancy {m['expectancy_r']:+.3f}R · total {m['total_r']:+.1f}R"
+                   f" · profit factor {pf if pf is not None else 'n/a'}")
+        typer.echo(f"  max drawdown {m['max_drawdown_r']:.1f}R · longest losing streak {m['longest_losing_streak']}"
+                   f" · exits {m['exit_reasons']}")
+        for side, d in m["by_direction"].items():
+            typer.echo(f"  {side:5}: {int(d['count'])} trades, {d['mean']:+.3f}R avg, {d['sum']:+.1f}R total")
+        loc = " · ".join(f"{k} {int(v['count'])} trades {v['mean']:+.3f}R" for k, v in m["by_h4_location"].items())
+        typer.echo(f"  H4 location (recorded, not required): {loc}")
+        labels = {"h4_aligned": "H4 bias aligned (recorded, not required)", "level_group": "level type",
+                  "retested": "came back to the level after entry (diagnostic only, not a filter)",
+                  "session": "session", "weekday": "weekday"}
+        for col, groups in m.get("breakdowns", {}).items():
+            txt = " · ".join(f"{k} {int(v['count'])} trades {v['mean']:+.3f}R" for k, v in groups.items())
+            typer.echo(f"  {labels.get(col, col)}: {txt}")
+        if m.get("averages"):
+            typer.echo("  averages: " + ", ".join(f"{k} {v}" for k, v in m["averages"].items()))
+        if vr.baseline.size:
+            typer.echo(f"  random baseline ({vr.baseline.size} runs): beats {vr.baseline_pct}% of them "
+                       f"(random mean {vr.baseline.mean():+.3f}R, 95th percentile {np.percentile(vr.baseline, 95):+.3f}R)")
+        for mode, a in vr.accounts.items():
+            extra = f", breaker would trip {a['breaker_tripped'][:10]}" if a["breaker_tripped"] else ""
+            typer.echo(f"  ${a['start_balance']:g} {mode:8}: end ${a['end_balance']:,.2f} ({a['return_pct']:+.1f}%), "
+                       f"max DD {a['max_drawdown_pct']:.1f}%, {a['trades_sized']} sized / {a['trades_skipped']} skipped"
+                       f"{', avg risk ' + str(a['avg_risk_pct']) + '%' if a['avg_risk_pct'] else ''}{extra}")
+        by_year = " · ".join(f"{y}: {int(d['count'])} trades {d['sum']:+.1f}R" for y, d in m["by_year"].items())
+        typer.echo(f"  by year: {by_year}")
+        marks = "  ".join(("[x] " if ok else "[ ] ") + k for k, ok in vr.verdict["checks"].items())
+        verdict = "PASSED" if vr.verdict["passed"] else "NOT PASSED"
+        typer.secho(f"  pass criteria: {marks}  ->  {verdict}",
+                    fg=typer.colors.GREEN if vr.verdict["passed"] else typer.colors.YELLOW)
+        vr.trades.to_csv(out_dir / f"trades_{vr.variant}_{period}.csv", index=False)
+    curves = {vr.variant: vr.trades[vr.trades["status"] == "taken"] for vr in res.variants}
+    img = plot_equity_r(curves, out_dir / f"equity_R_{period}.png",
+                        f"Cumulative R · {period} {res.start:%b %Y} - {res.end:%b %Y}")
+    typer.echo(f"\nSaved trades CSVs and {img}")
 
 
 @data_app.command("summary")

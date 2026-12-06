@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from xau.engine.bias import attach_h4_context, h4_context, location
+from xau.engine.breakouts import find_breakouts
 from xau.engine.fvg import find_fvgs
 from xau.engine.indicators import atr, previous_value
 from xau.engine.liquidity import build_pools
@@ -30,6 +31,7 @@ class ScanResult:
     sweeps: pd.DataFrame      # with session and time_eat
     fvgs: pd.DataFrame
     setups: pd.DataFrame      # one row per sweep: MSS, displacement, FVG, H4 context, status
+    breakouts: pd.DataFrame   # Strategy D: candles closing through liquidity, with every recorded field
 
 
 def scan(bars: pd.DataFrame, timeframe: str, cfg: StrategyConfig, h4: pd.DataFrame | None = None,
@@ -46,7 +48,8 @@ def scan(bars: pd.DataFrame, timeframe: str, cfg: StrategyConfig, h4: pd.DataFra
     swings = find_swings(df, d.swing_n[timeframe], tf_min)
     pools = build_pools(df, swings, df["atr"].to_numpy(dtype=float), tolerance_atr=d.equal_level_tolerance_atr,
                         lookback_bars=d.pool_lookback_bars, asian_window=cfg.sessions.asian_range,
-                        timeframe_minutes=tf_min)
+                        timeframe_minutes=tf_min, round_step=d.round_number_step,
+                        round_rearm=d.round_number_rearm_candles)
     atr_prev = previous_value(df["atr"])
     sweeps, resolved = resolve_pools(df, pools, atr_prev, sweep_min_atr=d.sweep_min_atr,
                                      sweep_max_atr=d.sweep_max_atr, timeframe_minutes=tf_min)
@@ -62,7 +65,8 @@ def scan(bars: pd.DataFrame, timeframe: str, cfg: StrategyConfig, h4: pd.DataFra
                             invalidation_buffer_atr=d.invalidation_buffer_atr if invalidation_buffer_atr is None
                             else invalidation_buffer_atr)
     setups = _with_context(setups, sweeps, df)
-    return ScanResult(timeframe, df, swings, resolved, sweeps, fvgs, setups)
+    breakouts = find_breakouts(df, resolved, atr_prev)
+    return ScanResult(timeframe, df, swings, resolved, sweeps, fvgs, setups, breakouts)
 
 
 def _with_context(setups: pd.DataFrame, sweeps: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:

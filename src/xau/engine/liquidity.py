@@ -6,6 +6,10 @@ Kinds of pool:
   them in between; the level is the outer of the two
 * asian_high / asian_low  - the Asian window's range, live from the window's end to the end of the day
 * pdh / pdl               - previous trading day's high/low, live for the whole trading day
+* round_high / round_low  - round numbers (every `round_number_step`, e.g. $10), where stop orders
+  cluster (Osler 2002, 2005). A level is live once price has stayed clear of it for
+  `round_number_rearm_candles`; the next candle that touches it decides it. A level price keeps
+  chopping through is not live: it holds no fresh stops.
 
 Every pool has `active_idx` (first candle allowed to interact with it, i.e. the first candle that
 opens at or after the moment the level is known) and `expire_idx` (first candle that may no longer
@@ -118,14 +122,42 @@ def session_pools(df: pd.DataFrame, asian_window: SessionWindow, timeframe_minut
     return pd.concat(frames, ignore_index=True)[POOL_COLUMNS]
 
 
+def round_number_pools(df: pd.DataFrame, step: float, rearm: int, timeframe_minutes: int) -> pd.DataFrame:
+    """Round-number levels that price has stayed clear of for `rearm` candles."""
+    n = len(df)
+    if n == 0 or step <= 0:
+        return pd.DataFrame(columns=POOL_COLUMNS)
+    lo, hi = df["low"].to_numpy(dtype=float), df["high"].to_numpy(dtype=float)
+    times = df["time_utc"].reset_index(drop=True)
+    tf = pd.Timedelta(minutes=timeframe_minutes)
+    rows = []
+    for level in np.arange(np.ceil(lo.min() / step) * step, hi.max() + step, step):
+        clear = ~((lo <= level) & (hi >= level))
+        edges = np.diff(np.concatenate([[0], clear.astype(np.int8), [0]]))
+        starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)   # ends exclusive
+        for s, e in zip(starts, ends, strict=True):
+            if e - s < rearm:
+                continue
+            a = s + rearm
+            side = "high" if hi[s] < level else "low"          # level above price holds buy stops
+            rows.append({
+                "kind": f"round_{side}", "side": side, "level": float(level), "origin_time": times.iloc[s],
+                "known_at": times.iloc[a - 1] + tf, "active_idx": a, "expire_idx": min(e + 1, n),
+            })
+    return pd.DataFrame(rows, columns=POOL_COLUMNS)
+
+
 def build_pools(df: pd.DataFrame, swings: pd.DataFrame, atr_values: np.ndarray, *, tolerance_atr: float,
-                lookback_bars: int, asian_window: SessionWindow, timeframe_minutes: int) -> pd.DataFrame:
+                lookback_bars: int, asian_window: SessionWindow, timeframe_minutes: int,
+                round_step: float | None = None, round_rearm: int = 8) -> pd.DataFrame:
     """Every pool for this frame, sorted by when it becomes usable."""
     parts = [
         swing_pools(df, swings, lookback_bars),
         equal_level_pools(df, swings, atr_values, tolerance_atr, lookback_bars),
         session_pools(df, asian_window, timeframe_minutes),
     ]
+    if round_step:
+        parts.append(round_number_pools(df, round_step, round_rearm, timeframe_minutes))
     parts = [p for p in parts if not p.empty]
     if not parts:
         return pd.DataFrame(columns=["pool_id", *POOL_COLUMNS])

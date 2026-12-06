@@ -133,3 +133,36 @@ def pick_for_review(setups: pd.DataFrame, k: int, seed: int = 7) -> pd.DataFrame
     buckets = np.array_split(np.arange(len(confirmed)), k)
     rng = np.random.default_rng(seed)
     return confirmed.iloc[[int(rng.choice(b)) for b in buckets]]
+
+
+SERIES = ["#0969da", "#bf3989", "#1a7f37", "#9a6700"]     # fixed order per variant
+
+
+def plot_equity_r(curves: dict[str, pd.DataFrame], out_path: Path, title: str) -> Path:
+    """Cumulative R over time, one line per variant (curves: variant -> trades with exit_time, outcome_r)."""
+    fig, ax = plt.subplots(figsize=(11, 5.2), dpi=110)
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(MUTED)
+    ax.axhline(0, color=MUTED, linewidth=1)
+    for (name, tr), color in zip(curves.items(), SERIES, strict=False):
+        if tr.empty:
+            continue
+        tr = tr.sort_values("exit_time")
+        t = pd.concat([pd.to_datetime(tr["entry_time"]).iloc[:1], pd.to_datetime(tr["exit_time"])], ignore_index=True)
+        cum = pd.concat([pd.Series([0.0]), tr["outcome_r"].cumsum()], ignore_index=True)
+        ax.step(t, cum, where="post", color=color, linewidth=2, label=f"{name} ({len(tr)} trades)")
+        ax.annotate(f"{name} {cum.iloc[-1]:+.1f}R", (t.iloc[-1], cum.iloc[-1]), xytext=(6, 0),
+                    textcoords="offset points", color=INK, fontsize=9, va="center")
+    ax.set_ylabel("Cumulative result (R)", color=MUTED, fontsize=9)
+    ax.tick_params(colors=MUTED, labelsize=9)
+    ax.legend(frameon=False, fontsize=9, loc="upper left")
+    ax.set_title(title, loc="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path

@@ -56,6 +56,17 @@ def window_end_utc(days: pd.Series, window: SessionWindow) -> pd.Series:
     )
 
 
+def window_end_index(times: pd.Series, window: SessionWindow) -> np.ndarray:
+    """For each candle: the index of the first candle at or after its trading day's window end
+    (len(times) when the data ends first). Used for the end-of-session time exit."""
+    t = times.reset_index(drop=True)
+    days = trading_day(t)
+    unique_days = days.drop_duplicates()
+    ends = pd.Series(window_end_utc(unique_days, window).to_numpy(), index=unique_days.to_numpy())
+    end_per_candle = pd.DatetimeIndex(ends.reindex(days.to_numpy()).to_numpy())
+    return np.searchsorted(pd.DatetimeIndex(t).asi8, end_per_candle.asi8, side="left")
+
+
 def asian_ranges(df: pd.DataFrame, window: SessionWindow) -> pd.DataFrame:
     """High and low of the Asian window for each trading day.
 
@@ -94,5 +105,5 @@ def previous_day_levels(df: pd.DataFrame, timeframe_minutes: int) -> pd.DataFram
 
 __all__ = [
     "EAT", "SESSION_NAMES", "asian_ranges", "in_window", "previous_day_levels",
-    "session_labels", "to_eat", "trading_day", "window_end_utc",
+    "session_labels", "to_eat", "window_end_index", "trading_day", "window_end_utc",
 ]

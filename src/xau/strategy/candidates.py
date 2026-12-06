@@ -20,7 +20,7 @@ import pandas as pd
 KILLZONES = ("london", "new_york")
 A_KINDS = {"bullish": {"swing_low", "equal_lows"}, "bearish": {"swing_high", "equal_highs"}}
 B_KINDS = {"bullish": {"asian_low", "pdl"}, "bearish": {"asian_high", "pdh"}}
-VARIANT_TIMEFRAME = {"A1": "M15", "A2": "M15", "B1": "M5", "B2": "M5"}
+VARIANT_TIMEFRAME = {"A1": "M15", "A2": "M15", "B1": "M5", "B2": "M5", "D1": "M15", "D2": "M15", "D3": "M15"}
 
 
 @dataclass(frozen=True)
@@ -74,10 +74,28 @@ def candidates(setups: pd.DataFrame, variant: str, rules: Rules = SPEC_RULES) ->
     return setups[ok]
 
 
+def breakout_candidates(breakouts: pd.DataFrame, strategy_cfg: dict) -> pd.DataFrame:
+    """Strategy D: breakouts in London / New York hours whose candle body (in the break direction)
+    is at least `break_body_atr` x ATR. The chase limit is checked again with the real spread when the
+    order is built; here the close stands in for the entry."""
+    if breakouts.empty:
+        return breakouts
+    ok = breakouts["session"].isin(KILLZONES)
+    ok &= breakouts["body_atr"] >= float(strategy_cfg["break_body_atr"]) - 1e-9
+    ok &= breakouts["beyond_atr"] <= float(strategy_cfg.get("max_entry_beyond_atr", 1.0)) + 1e-9
+    return breakouts[ok]
+
+
+def rules_from_config(strategy_cfg: dict) -> Rules:
+    """The relaxations a variant's config entry switches on (`require_discount: false`)."""
+    return Rules(require_location=bool(strategy_cfg.get("require_discount", True)))
+
+
 def monthly_counts(rows: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     """Candidates per calendar month, including months with none."""
     months = pd.period_range(start.tz_convert(None), end.tz_convert(None), freq="M")
     if rows.empty:
         return pd.Series(0, index=months)
-    per = pd.to_datetime(rows["sweep_time_utc"]).dt.tz_convert(None).dt.to_period("M").value_counts()
+    col = "sweep_time_utc" if "sweep_time_utc" in rows else "time_utc"
+    per = pd.to_datetime(rows[col]).dt.tz_convert(None).dt.to_period("M").value_counts()
     return per.reindex(months, fill_value=0)
