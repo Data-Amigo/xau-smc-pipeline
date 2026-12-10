@@ -65,6 +65,26 @@ def _session_paths(close: np.ndarray, high: np.ndarray, low: np.ndarray, idx: np
     return move, mfe, mae, minutes_bars
 
 
+def measure_bars(bars: pd.DataFrame, idx: np.ndarray, direction: np.ndarray, horizons_bars: dict[str, int],
+                 end_idx: np.ndarray | None = None, end_label: str = SESSION_END) -> pd.DataFrame:
+    """Per-signal moves at fixed horizons given in candles ({"1d": 1, "5d": 5, ...}) and, optionally,
+    up to a per-candle end index (e.g. the end of the Asian window)."""
+    c = bars["close"].to_numpy(dtype=float)
+    h = bars["high"].to_numpy(dtype=float)
+    lo = bars["low"].to_numpy(dtype=float)
+    atr = bars["atr"].to_numpy(dtype=float)
+    idx = np.asarray(idx, dtype=int)
+    direction = np.asarray(direction, dtype=float)
+    out = pd.DataFrame({"idx": idx, "dir": direction})
+    for label, nb in horizons_bars.items():
+        mv, fe, ae = _paths(c, h, lo, idx, direction, atr, nb)
+        out[f"move_{label}"], out[f"mfe_{label}"], out[f"mae_{label}"] = mv, fe, ae
+    if end_idx is not None:
+        mv, fe, ae, _ = _session_paths(c, h, lo, idx, direction, atr, end_idx)
+        out[f"move_{end_label}"], out[f"mfe_{end_label}"], out[f"mae_{end_label}"] = mv, fe, ae
+    return out
+
+
 def measure(bars: pd.DataFrame, idx: np.ndarray, direction: np.ndarray, timeframe_minutes: int,
             session_end_idx: np.ndarray) -> pd.DataFrame:
     """Per-signal moves. `direction` is +1 (long) / -1 (short)."""
@@ -130,8 +150,32 @@ def random_signals(bars: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, s
     return idx, np.where(rng.random(len(idx)) < 0.5, 1.0, -1.0)
 
 
+def random_bars(bars: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, size: int = 20_000, seed: int = 7,
+                mask: np.ndarray | None = None, direction: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Random candles in the period (optionally only where `mask`): the benchmark. Direction is random,
+    or fixed (+1 / -1) to benchmark a one-sided signal against simply being long / short at any hour,
+    which strips out gold's general drift over the period."""
+    ok = (bars["atr"].notna() & (bars["time_utc"] >= start) & (bars["time_utc"] <= end)).to_numpy().copy()
+    if mask is not None:
+        ok &= mask
+    pool = np.flatnonzero(ok)
+    rng = np.random.default_rng(seed)
+    idx = np.sort(rng.choice(pool, size=min(size, len(pool)), replace=False)) if len(pool) else pool
+    if direction is not None:
+        return idx, np.full(len(idx), float(direction))
+    return idx, np.where(rng.random(len(idx)) < 0.5, 1.0, -1.0)
+
+
 def body_bucket(body_atr: pd.Series) -> pd.Series:
     return pd.cut(body_atr, [0.8 - 1e-9, 1.0, 1.2, np.inf], right=False, labels=["0.8-1.0", "1.0-1.2", "1.2+"])
+
+
+TIME_GROUPS = {"year": "year", "weekday": "weekday", "direction": "direction"}
+
+
+def add_time_groups(signals: pd.DataFrame) -> pd.DataFrame:
+    t = signals["time_utc"]
+    return signals.assign(year=t.dt.year, weekday=t.dt.day_name().str[:3])
 
 
 GROUPS = {
@@ -143,13 +187,16 @@ GROUPS = {
 }
 
 
-def breakdowns(signals: pd.DataFrame, moves: pd.DataFrame, horizon_keys: list[str]) -> dict[str, pd.DataFrame]:
+def breakdowns(signals: pd.DataFrame, moves: pd.DataFrame, horizon_keys: list[str],
+               groups: dict[str, str] | None = None) -> dict[str, pd.DataFrame]:
     """Average move and edge ratio per group at the chosen horizons."""
+    groups = GROUPS if groups is None else groups
     joined = pd.concat([signals.reset_index(drop=True), moves.drop(columns=["idx", "dir"]).reset_index(drop=True)],
                        axis=1)
-    joined["body"] = body_bucket(joined["body_atr"]).astype(str)
+    if "body_atr" in joined:
+        joined["body"] = body_bucket(joined["body_atr"]).astype(str)
     out = {}
-    for col in GROUPS:
+    for col in groups:
         if col not in joined or joined[col].isna().all():
             continue
         rows = []

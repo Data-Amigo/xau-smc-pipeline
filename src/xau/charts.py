@@ -169,10 +169,11 @@ def plot_equity_r(curves: dict[str, pd.DataFrame], out_path: Path, title: str) -
 
 
 def plot_signal_study(signal: pd.DataFrame, random: pd.DataFrame, out_path: Path, title: str,
-                      hurdle_atr: float | None = None) -> Path:
+                      hurdle_atr: float | None = None, labels: dict[str, str] | None = None,
+                      signal_name: str = "Breakout signals", random_name: str = "Random candles") -> Path:
     """Two panels over time since the signal: edge ratio, and average move with its 95% interval,
     for the signal and for random candles."""
-    labels = {"15": "15m", "30": "30m", "60": "1h", "120": "2h", "240": "4h", "session_end": "session end"}
+    labels = labels or {"15": "15m", "30": "30m", "60": "1h", "120": "2h", "240": "4h", "session_end": "session end"}
     keys = [h for h in signal["horizon"] if h in set(random["horizon"])]
     x = np.arange(len(keys))
     s = signal.set_index("horizon").loc[keys]
@@ -189,14 +190,14 @@ def plot_signal_study(signal: pd.DataFrame, random: pd.DataFrame, out_path: Path
         ax.set_xticklabels([labels.get(k, k) for k in keys], color=MUTED, fontsize=9)
         ax.tick_params(axis="y", colors=MUTED, labelsize=9)
     a1.axhline(1.0, color=MUTED, linewidth=1)
-    a1.plot(x, s["edge_ratio"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label="Breakout signals")
-    a1.plot(x, r["edge_ratio"], color=MUTED, linewidth=2, marker="o", markersize=5, label="Random candles")
+    a1.plot(x, s["edge_ratio"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label=signal_name)
+    a1.plot(x, r["edge_ratio"], color=MUTED, linewidth=2, marker="o", markersize=5, label=random_name)
     a1.set_title("Edge ratio (MFE / MAE)", loc="left", color=INK, fontsize=11)
     a1.legend(frameon=False, fontsize=9)
     a2.axhline(0.0, color=MUTED, linewidth=1)
     a2.fill_between(x, s["ci_low"], s["ci_high"], color=SERIES[0], alpha=0.15, linewidth=0)
-    a2.plot(x, s["avg_move_atr"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label="Breakout signals")
-    a2.plot(x, r["avg_move_atr"], color=MUTED, linewidth=2, marker="o", markersize=5, label="Random candles")
+    a2.plot(x, s["avg_move_atr"], color=SERIES[0], linewidth=2, marker="o", markersize=5, label=signal_name)
+    a2.plot(x, r["avg_move_atr"], color=MUTED, linewidth=2, marker="o", markersize=5, label=random_name)
     if hurdle_atr is not None and np.isfinite(hurdle_atr):
         a2.axhline(hurdle_atr, color=DOWN, linewidth=1.2, linestyle="--")
         a2.annotate(f"cost hurdle {hurdle_atr:.2f} ATR", (x[-1], hurdle_atr), xytext=(0, 4),
@@ -204,6 +205,242 @@ def plot_signal_study(signal: pd.DataFrame, random: pd.DataFrame, out_path: Path
     a2.set_title("Average move in the signal direction (ATR, 95% interval)", loc="left", color=INK, fontsize=11)
     a2.legend(frameon=False, fontsize=9, loc="lower left")
     fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+TRADE_GROUPS = {
+    "win": "hit the 2R target",
+    "near_miss": "went +1R or more in favour, then hit the stop",
+    "quick_loss": "never got +0.3R in favour before the stop",
+}
+
+
+def trade_group(trade: pd.Series) -> str | None:
+    if trade.get("status") != "taken":
+        return None
+    if trade["exit_reason"] == "target":
+        return "win"
+    if trade["exit_reason"] == "stop":
+        if trade["mfe_r"] >= 1.0:
+            return "near_miss"
+        if trade["mfe_r"] < 0.3:
+            return "quick_loss"
+    return None
+
+
+def pick_trades(trades: pd.DataFrame, k: int, seed: int = 7) -> pd.DataFrame:
+    """Up to k trades per review group, spread across the period."""
+    t = trades.assign(group=trades.apply(trade_group, axis=1)).dropna(subset=["group"])
+    out = []
+    for g in TRADE_GROUPS:
+        sub = t[t["group"] == g].sort_values("entry_time").reset_index(drop=True)
+        out.append(sub if len(sub) <= k else pick_for_review(sub.assign(status="confirmed"), k, seed))
+    return pd.concat(out, ignore_index=True) if out else t.iloc[:0]
+
+
+def plot_trade(bars: pd.DataFrame, trade: pd.Series, out_path: Path, timeframe: str,
+               before: int = 30, after: int = 8, max_hold: int = 120) -> Path:
+    """One backtest trade on its candles: swept level and sweep wick, MSS level, FVG box, entry,
+    stop and target zones, the exit, and how far price went for and against it (in R)."""
+    t = bars["time_utc"]
+    sweep_i = int(t.searchsorted(pd.Timestamp(trade["sweep_time_utc"])))
+    entry_i = int(t.searchsorted(pd.Timestamp(trade["entry_time"])))
+    exit_i = int(t.searchsorted(pd.Timestamp(trade["exit_time"])))
+    lo_i = max(0, sweep_i - before)
+    hi_i = min(len(bars) - 1, min(exit_i, entry_i + max_hold) + after)
+    w = bars.iloc[lo_i:hi_i + 1].reset_index(drop=True)
+    x = np.arange(len(w))
+    rel = lambda idx: int(idx) - lo_i  # noqa: E731
+    long = trade["direction"] == "long"
+
+    fig, ax = plt.subplots(figsize=(13, 6.4), dpi=110)
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(MUTED)
+    up = w["close"] >= w["open"]
+    colors = np.where(up, UP, DOWN)
+    ax.vlines(x, w["low"], w["high"], colors=colors, linewidth=1)
+    for xi, b, hgt, col in zip(x, np.minimum(w["open"], w["close"]),
+                               np.maximum((w["close"] - w["open"]).abs(), 1e-9), colors, strict=True):
+        ax.add_patch(Rectangle((xi - 0.35, b), 0.7, hgt, facecolor=col, edgecolor=col, linewidth=0.6))
+
+    s = rel(sweep_i)
+    ax.hlines(trade["sweep_level"], 0, s + 0.5, colors=LEVEL, linestyles="--", linewidth=1.3)
+    ax.annotate(f"Swept {str(trade['sweep_kind']).replace('_', ' ')} {_fmt(trade['sweep_level'])}",
+                (0.3, trade["sweep_level"]), xytext=(0, -13 if long else 5), textcoords="offset points",
+                color=LEVEL, fontsize=9)
+    ax.plot(s, trade["sweep_extreme"], marker="^" if long else "v", color=LEVEL, markersize=9,
+            markeredgecolor="white", markeredgewidth=1.5, zorder=5)
+    if pd.notna(trade.get("mss_level")):
+        ax.hlines(trade["mss_level"], s, rel(entry_i), colors=MSS, linewidth=1.4)
+        ax.annotate(f"MSS {_fmt(trade['mss_level'])}", (s, trade["mss_level"]), xytext=(0, 5 if long else -13),
+                    textcoords="offset points", color=MSS, fontsize=9)
+    if pd.notna(trade.get("fvg_low")) and pd.notna(trade.get("fvg_high")):
+        ax.add_patch(Rectangle((s, trade["fvg_low"]), rel(entry_i) - s + 0.5, trade["fvg_high"] - trade["fvg_low"],
+                               facecolor=FVG, alpha=0.2, edgecolor=FVG, linewidth=0.8))
+
+    e, xe = rel(entry_i), min(rel(exit_i), len(w) - 1)
+    span = max(xe - e, 1) + 0.5
+    ax.add_patch(Rectangle((e - 0.4, min(trade["entry"], trade["stop"])), span, abs(trade["entry"] - trade["stop"]),
+                           facecolor=DOWN, alpha=0.10, linewidth=0))
+    ax.add_patch(Rectangle((e - 0.4, min(trade["entry"], trade["target"])), span,
+                           abs(trade["target"] - trade["entry"]), facecolor=UP, alpha=0.10, linewidth=0))
+    for price, label, col in ((trade["entry"], "Entry", INK), (trade["stop"], "Stop", DOWN),
+                              (trade["target"], "Target 2R", UP)):
+        ax.hlines(price, e - 0.4, e - 0.4 + span, colors=col, linewidth=1.3)
+        ax.annotate(f"{label} {_fmt(price)}", (e - 0.4 + span, price), xytext=(12, -3), textcoords="offset points",
+                    color=col, fontsize=9)
+    ax.plot(e, trade["entry"], marker=">", color=INK, markersize=8, zorder=6)
+    ax.plot(xe, trade["exit"], marker="X", color=UP if trade["outcome_r"] > 0 else DOWN, markersize=10,
+            markeredgecolor="white", zorder=6)
+    if exit_i > entry_i + max_hold:
+        ax.annotate("exit later (chart cut)", (len(w) - 1, trade["exit"]), ha="right", color=MUTED, fontsize=9)
+
+    eat = to_eat(w["time_utc"])
+    step = max(1, len(w) // 12)
+    ax.set_xticks(x[::step])
+    ax.set_xticklabels(eat.dt.strftime("%d %b\n%H:%M").iloc[::step], color=MUTED, fontsize=8)
+    ax.tick_params(axis="y", colors=MUTED, labelsize=9)
+    ax.set_xlim(-1, len(w) + 4)
+    ax.set_xlabel("Nairobi time (EAT)", color=MUTED, fontsize=9)
+    group = trade_group(trade)
+    when = pd.Timestamp(trade["entry_time"]).tz_convert("Africa/Nairobi")
+    ax.set_title(f"{trade['variant']} {trade['direction']} · {timeframe} · {when:%a %d %b %Y %H:%M} EAT · "
+                 f"{trade['outcome_r']:+.2f}R ({TRADE_GROUPS.get(group, trade['exit_reason'])})",
+                 loc="left", color=INK, fontsize=12, fontweight="bold", pad=22)
+    facts = [f"stop {trade['risk_atr']:.1f}×ATR (${trade['risk']:.2f})",
+             f"best +{trade['mfe_r']:.2f}R", f"worst {trade['mae_r']:+.2f}R",
+             f"H4 bias {trade.get('h4_bias')}", f"H4 {trade.get('h4_location')}"]
+    ax.text(0, 1.02, " · ".join(facts), transform=ax.transAxes, color=MUTED, fontsize=9)
+    fig.text(0.01, 0.01, f"MT5 (UTC): entry candle {pd.Timestamp(trade['entry_time']):%Y.%m.%d %H:%M}",
+             color=MUTED, fontsize=8)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def _clean_axes(ax) -> None:
+    ax.grid(True, axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    for sp in ("left", "bottom"):
+        ax.spines[sp].set_color(MUTED)
+    ax.tick_params(colors=MUTED, labelsize=8)
+
+
+def plot_anatomy_clock(slots: pd.DataFrame, order: list[str], out_path: Path, title: str) -> Path:
+    """Two panels over the trading day in Nairobi time: activity (average 30-min range, UK winter vs
+    UK summer) and direction (average 30-min move with 95% interval, all year)."""
+    x = np.arange(len(order))
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(13, 8), dpi=110, sharex=True)
+    for ax in (a1, a2):
+        _clean_axes(ax)
+    for season, color in (("UK winter", SERIES[0]), ("UK summer", SERIES[1])):
+        s = slots[slots["season"] == season].set_index("eat_slot").reindex(order)
+        a1.plot(x, s["range_atr"], color=color, linewidth=2, label=season)
+    a1.set_title("Activity: average 30-minute range (× daily ATR)", loc="left", color=INK, fontsize=11)
+    a1.legend(frameon=False, fontsize=9)
+    s = slots[slots["season"] == "all year"].set_index("eat_slot").reindex(order)
+    a2.axhline(0, color=MUTED, linewidth=1)
+    colors = [UP if v > 0 else DOWN for v in s["move_atr"].fillna(0)]
+    a2.bar(x, s["move_atr"], width=0.7, color=colors, alpha=0.85)
+    a2.vlines(x, s["ci_low"], s["ci_high"], color=INK, linewidth=0.8)
+    a2.set_title("Direction: average 30-minute move (× daily ATR) with 95% interval, all year", loc="left",
+                 color=INK, fontsize=11)
+    a2.set_xticks(x[::2])
+    a2.set_xticklabels(order[::2], rotation=0, fontsize=8, color=MUTED)
+    a2.set_xlabel("Nairobi time (EAT) · trading day runs 03:00 → 03:00", color=MUTED, fontsize=9)
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def plot_day_extremes(ext: pd.DataFrame, out_path: Path, title: str) -> Path:
+    """Share of days whose high / low was made in each Nairobi-time hour (trading-day order)."""
+    hours = [(3 + i) % 24 for i in range(24)]
+    hi = ext["high_eat_hour"].value_counts(normalize=True).reindex(hours, fill_value=0)
+    lo = ext["low_eat_hour"].value_counts(normalize=True).reindex(hours, fill_value=0)
+    x = np.arange(24)
+    fig, ax = plt.subplots(figsize=(13, 4.8), dpi=110)
+    _clean_axes(ax)
+    ax.bar(x - 0.2, hi.to_numpy() * 100, width=0.38, color=SERIES[0], label="Day's high made in this hour")
+    ax.bar(x + 0.2, lo.to_numpy() * 100, width=0.38, color=SERIES[1], label="Day's low made in this hour")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{h:02d}:00" for h in hours], fontsize=8, color=MUTED)
+    ax.set_ylabel("% of days", color=MUTED, fontsize=9)
+    ax.set_xlabel("Nairobi time (EAT)", color=MUTED, fontsize=9)
+    ax.legend(frameon=False, fontsize=9)
+    ax.set_title(title, loc="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def plot_persistence(tables: dict[str, pd.DataFrame], out_path: Path, title: str) -> Path:
+    """One panel per timeframe: move in the trend's direction by strength bucket (up / down trends),
+    with 95% intervals and the plain long / short lines for the same horizon."""
+    fig, axes = plt.subplots(1, len(tables), figsize=(6.5 * len(tables), 4.8), dpi=110, squeeze=False)
+    for ax, (name, t) in zip(axes[0], tables.items(), strict=True):
+        _clean_axes(ax)
+        x = np.arange(3)
+        for k, (side, color) in enumerate((("up", SERIES[0]), ("down", SERIES[1]))):
+            rows = [t[t["group"] == f"{b} {side}trend"].iloc[0] for b in ("weak", "moderate", "strong")]
+            m = np.array([r["move_atr"] for r in rows])
+            lo = np.array([r["ci_low"] for r in rows])
+            hi = np.array([r["ci_high"] for r in rows])
+            xs = x + (k - 0.5) * 0.36
+            ax.bar(xs, m, width=0.34, color=color, label=f"{side}trend: move in trend direction")
+            ax.vlines(xs, lo, hi, color=INK, linewidth=1)
+        ax.axhline(0, color=MUTED, linewidth=1)
+        for grp, ls in (("plain long (any candle)", "--"), ("plain short (any candle)", ":")):
+            v = t[t["group"] == grp]["move_atr"].iloc[0]
+            ax.axhline(v, color=MUTED, linestyle=ls, linewidth=1.2, label=grp)
+        ax.set_xticks(x)
+        ax.set_xticklabels(["weak |S|<1", "moderate 1-2", "strong |S|≥2"], color=MUTED, fontsize=9)
+        ax.set_ylabel("move (× ATR of that timeframe)", color=MUTED, fontsize=9)
+        ax.set_title(name, loc="left", color=INK, fontsize=11)
+    axes[0][0].legend(frameon=False, fontsize=8, loc="best")
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def plot_equity_usd(curves: dict[str, pd.Series], out_path: Path, title: str,
+                    in_market: pd.DataFrame | None = None) -> Path:
+    """Profit per 1 oz over time (marked to market), one line per approach; optional shading for the
+    periods a strategy holds a position (in_market: entry_time / exit_time)."""
+    fig, ax = plt.subplots(figsize=(12, 5.4), dpi=110)
+    _clean_axes(ax)
+    ax.grid(True, axis="x", color=GRID, linewidth=0.6)
+    ax.axhline(0, color=MUTED, linewidth=1)
+    if in_market is not None:
+        for r in in_market.itertuples(index=False):
+            ax.axvspan(r.entry_time, r.exit_time, color=SERIES[0], alpha=0.07, linewidth=0)
+    for (name, eq), color in zip(curves.items(), SERIES, strict=False):
+        ax.plot(eq.index, eq.to_numpy(), color=color, linewidth=1.8, label=name)
+        ax.annotate(f"{name} {eq.iloc[-1]:+,.0f}", (eq.index[-1], eq.iloc[-1]), xytext=(6, 0),
+                    textcoords="offset points", color=INK, fontsize=9, va="center")
+    ax.set_ylabel("Profit per 1 oz (USD), after costs", color=MUTED, fontsize=9)
+    ax.legend(frameon=False, fontsize=9, loc="upper left")
+    ax.set_title(title, loc="left", color=INK, fontsize=12, fontweight="bold")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(out_path, facecolor="white")

@@ -63,8 +63,9 @@ def window_end_index(times: pd.Series, window: SessionWindow) -> np.ndarray:
     days = trading_day(t)
     unique_days = days.drop_duplicates()
     ends = pd.Series(window_end_utc(unique_days, window).to_numpy(), index=unique_days.to_numpy())
-    end_per_candle = pd.DatetimeIndex(ends.reindex(days.to_numpy()).to_numpy())
-    return np.searchsorted(pd.DatetimeIndex(t).asi8, end_per_candle.asi8, side="left")
+    end_per_candle = pd.DatetimeIndex(ends.reindex(days.to_numpy()).to_numpy()).as_unit("ns")
+    # compare in one unit: pandas may store times in us or ns, and asi8 counts in the stored unit
+    return np.searchsorted(pd.DatetimeIndex(t).as_unit("ns").asi8, end_per_candle.asi8, side="left")
 
 
 def asian_ranges(df: pd.DataFrame, window: SessionWindow) -> pd.DataFrame:
