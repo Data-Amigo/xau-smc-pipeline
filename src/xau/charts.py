@@ -424,7 +424,8 @@ def plot_persistence(tables: dict[str, pd.DataFrame], out_path: Path, title: str
 
 
 def plot_equity_usd(curves: dict[str, pd.Series], out_path: Path, title: str,
-                    in_market: pd.DataFrame | None = None) -> Path:
+                    in_market: pd.DataFrame | None = None,
+                    ylabel: str = "Profit per 1 oz (USD), after costs") -> Path:
     """Profit per 1 oz over time (marked to market), one line per approach; optional shading for the
     periods a strategy holds a position (in_market: entry_time / exit_time)."""
     fig, ax = plt.subplots(figsize=(12, 5.4), dpi=110)
@@ -438,9 +439,65 @@ def plot_equity_usd(curves: dict[str, pd.Series], out_path: Path, title: str,
         ax.plot(eq.index, eq.to_numpy(), color=color, linewidth=1.8, label=name)
         ax.annotate(f"{name} {eq.iloc[-1]:+,.0f}", (eq.index[-1], eq.iloc[-1]), xytext=(6, 0),
                     textcoords="offset points", color=INK, fontsize=9, va="center")
-    ax.set_ylabel("Profit per 1 oz (USD), after costs", color=MUTED, fontsize=9)
+    ax.set_ylabel(ylabel, color=MUTED, fontsize=9)
     ax.legend(frameon=False, fontsize=9, loc="upper left")
     ax.set_title(title, loc="left", color=INK, fontsize=12, fontweight="bold")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, facecolor="white")
+    plt.close(fig)
+    return out_path
+
+
+def plot_turtle_trade(daily: pd.DataFrame, levels: pd.DataFrame, trade: pd.Series, out_path: Path,
+                      entry_days: int, exit_days: int, before: int = 40, after: int = 8) -> Path:
+    """One Turtle trade on daily candles, for checking by hand against MT5: the entry channel it
+    broke, the exit channel that closed it, the 2N stop from the first Unit, every Unit's fill and
+    the exit. Days are trading days in UTC (MT5 server time on Exness)."""
+    d = daily.reset_index(drop=True)
+    lv = levels.reset_index(drop=True)
+    days = d["time_utc"]
+    e_day = pd.Timestamp(trade["entry_time"]).floor("D")
+    x_day = pd.Timestamp(trade["exit_time"]).floor("D")
+    ei = int(days.searchsorted(e_day))
+    xi = min(int(days.searchsorted(x_day)), len(d) - 1)
+    lo_i, hi_i = max(0, ei - before), min(len(d) - 1, xi + after)
+    w, wl = d.iloc[lo_i:hi_i + 1].reset_index(drop=True), lv.iloc[lo_i:hi_i + 1].reset_index(drop=True)
+    x = np.arange(len(w))
+    long = trade["direction"] == "long"
+    fig, ax = plt.subplots(figsize=(13, 6.4), dpi=110)
+    _clean_axes(ax)
+    up = w["close"] >= w["open"]
+    colors = np.where(up, UP, DOWN)
+    ax.vlines(x, w["low"], w["high"], colors=colors, linewidth=1)
+    for xi_, b_, hgt, col in zip(x, np.minimum(w["open"], w["close"]), np.maximum((w["close"] - w["open"]).abs(),
+                                                                                1e-9), colors, strict=True):
+        ax.add_patch(Rectangle((xi_ - 0.35, b_), 0.7, hgt, facecolor=col, edgecolor=col, linewidth=0.6))
+    ent_col = f"hi{entry_days}" if long else f"lo{entry_days}"
+    ext_col = f"lo{exit_days}" if long else f"hi{exit_days}"
+    ax.step(x, wl[ent_col], where="mid", color=LEVEL, linewidth=1.2, linestyle="--",
+            label=f"{entry_days}-day {'high' if long else 'low'} (entry channel)")
+    ax.step(x, wl[ext_col], where="mid", color=MSS, linewidth=1.2, linestyle=":",
+            label=f"{exit_days}-day {'low' if long else 'high'} (exit channel)")
+    e_rel, x_rel = ei - lo_i, xi - lo_i
+    stop0 = trade["entry_price"] - (2 if long else -2) * trade["n_at_entry"]
+    ax.hlines(stop0, e_rel - 0.4, x_rel + 0.4, colors=DOWN, linewidth=1.2, label="2N stop from the first Unit")
+    ax.plot(e_rel, trade["entry_price"], marker="^" if long else "v", color=INK, markersize=10, zorder=6,
+            label=f"entry {_fmt(trade['entry_price'])} ({int(trade['units'])} Unit(s))")
+    ax.plot(x_rel, trade["exit_price"], marker="X", color=UP if trade["net_usd"] > 0 else DOWN, markersize=11,
+            markeredgecolor="white", zorder=6, label=f"exit {_fmt(trade['exit_price'])} ({trade['exit_reason']})")
+    step = max(1, len(w) // 12)
+    ax.set_xticks(x[::step])
+    ax.set_xticklabels(w["time_utc"].dt.strftime("%d %b\n%Y").iloc[::step], color=MUTED, fontsize=8)
+    ax.set_xlim(-1, len(w) + 1)
+    ax.legend(frameon=False, fontsize=8, loc="upper left")
+    label = trade["system"] if trade["kind"] == trade["system"] else f"{trade['system']} {trade['kind']}"
+    ax.set_title(f"{label} {trade['direction']} · entered "
+                 f"{pd.Timestamp(trade['entry_time']):%Y.%m.%d %H:%M} UTC · N {trade['n_at_entry']:.2f} · "
+                 f"{trade['unit_lots']:.2f} lot per Unit · net {trade['net_usd']:+,.0f} USD ({trade['net_r']:+.2f}R)",
+                 loc="left", color=INK, fontsize=11, fontweight="bold")
+    fig.text(0.01, 0.01, "Daily candles by trading day, 00:00-24:00 UTC (= MT5 server time). Check: entry just "
+             "beyond the dashed channel, exit at the dotted channel or the red stop.", color=MUTED, fontsize=8)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(out_path, facecolor="white")

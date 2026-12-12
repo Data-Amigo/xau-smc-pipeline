@@ -1106,6 +1106,117 @@ def regimes_cmd(
                "test defined in advance.")
 
 
+@app.command("turtle")
+@reported("turtle", _root)
+def turtle_cmd(
+    period: str = typer.Option("build", help="build (default) | holdout | all"),
+    open_holdout: bool = typer.Option(False, "--open-holdout", help="Only for the final, frozen version."),
+    swap_long_points: float = typer.Option(None, "--swap-long-points", help="MT5 Swap long, points per night."),
+    swap_short_points: float = typer.Option(None, "--swap-short-points", help="MT5 Swap short, points per night."),
+    equity: float = typer.Option(10_000.0, help="Notional test account (USD)."),
+    check: int = typer.Option(5, help="Random trades per system to chart for checking by hand in MT5."),
+) -> None:
+    """Strategy T: the Turtle system on gold, System 1 and System 2, exactly as the agreed rulebook
+    (spec doc, section "Strategy T"). Reports section 9, the pass rule, and charts random trades
+    for the hand check (section 11) before any result should be trusted."""
+    import pandas as pd
+
+    from xau.backtest.runner import HoldoutLocked, period_bounds
+    from xau.charts import plot_equity_usd, plot_turtle_trade
+    from xau.data.ingest import load_bars
+    from xau.data.quality import infer_point
+    from xau.db.session import get_engine
+    from xau.research.signals import daily_bars
+    from xau.strategy import turtle as tt
+
+    cfg = get_config()
+    try:
+        start, end = period_bounds(cfg, period, open_holdout)
+    except HoldoutLocked as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(1) from exc
+    h1 = load_bars(get_engine(), cfg.instrument.symbol, "H1", start=start - pd.Timedelta(days=150), end=end)
+    if h1.empty:
+        typer.secho("H1: no bars stored. Run `xau data pull`.", fg=typer.colors.YELLOW)
+        raise typer.Exit(1)
+    h1 = h1.reset_index(drop=True)
+    point = infer_point(h1)
+    daily = daily_bars(h1)
+    levels = tt.daily_levels(daily)
+    ins = cfg.instrument
+    out = REPO_ROOT / "data_out" / "turtle"
+    out.mkdir(parents=True, exist_ok=True)
+
+    in_p = daily[(daily["time_utc"] >= start.floor("D")) & (daily["time_utc"] <= end)]
+    g0, g1 = float(in_p["open"].iloc[0]), float(in_p["close"].iloc[-1])
+    typer.secho(f"Strategy T · Turtle on {ins.symbol} · {period} {start:%Y-%m-%d} -> {end:%Y-%m-%d} · "
+                f"${equity:,.0f} notional · 1 lot = {ins.contract_size_oz:g} oz", bold=True)
+    typer.echo(f"  gold over the period: {g0:,.2f} -> {g1:,.2f} ({g1 / g0 - 1:+.1%}) · "
+               f"{len(in_p)} trading days")
+    for name, val in (("Swap long", swap_long_points), ("Swap short", swap_short_points)):
+        if val is None:
+            typer.secho(f"  {name} NOT set: treated as 0 (pass --{name.lower().replace(' ', '-')}-points).",
+                        fg=typer.colors.YELLOW)
+    results, rows = {}, []
+    for system in tt.SYSTEMS:
+        p = tt.TurtleParams(system=system, start_equity=equity, contract_oz=ins.contract_size_oz,
+                            lot_step=ins.lot_step, min_lot=ins.min_lot, point=point,
+                            slippage_usd=cfg.costs.slippage_usd, swap_long_points=swap_long_points or 0.0,
+                            swap_short_points=swap_short_points or 0.0)
+        res = tt.run_turtle(h1, start, end, p, daily=daily)
+        r = tt.report(res)
+        results[system] = (res, r)
+        if r["trades"] == 0:
+            rows.append({"system": system, "trades": 0})
+            continue
+        rows.append({
+            "system": system, "trades": r["trades"], "long/short": f"{r['longs']}/{r['shorts']}",
+            "win rate": f"{r['win_rate']:.0%}", "avg win": f"{r['avg_win_usd']:,.0f}",
+            "avg loss": f"{r['avg_loss_usd']:,.0f}", "win/loss": f"{r['payoff']:.2f}",
+            "expectancy R": f"{r['expectancy_r']:+.2f}", "net USD": f"{r['total_net_usd']:+,.0f}",
+            "return": f"{r['return_pct']:+.1%}", "max DD": f"{r['max_dd_pct']:.1%}",
+            "losing streak": r["longest_losing_streak"], "avg Units": f"{r['avg_units']:.1f}",
+            "avg hold d": f"{r['avg_hold_days']:.0f}"})
+    typer.echo(pd.DataFrame(rows).to_string(index=False))
+    for system, (res, r) in results.items():
+        if r["trades"] == 0:
+            continue
+        typer.secho(f"\n  {system}", bold=True)
+        top3 = res["trades"]["net_usd"].nlargest(3).sum()
+        typer.echo(f"    long trades {r['long_net_usd']:+,.0f} USD · short trades {r['short_net_usd']:+,.0f} USD · "
+                   f"the 3 best trades made {top3:+,.0f} of the {r['total_net_usd']:+,.0f} USD net")
+        typer.echo(f"    costs: spread {r['spread_usd']:,.0f} · slippage {r['slippage_usd']:,.0f} · swap "
+                   f"{r['swap_usd']:+,.0f} USD · signals not traded: {r['skipped']}")
+        y = r["yearly"].rename_axis("year").rename("net USD")
+        typer.echo("    by year: " + " · ".join(f"{k} {v:+,.0f}" for k, v in y.items()))
+        checks = [
+            ("net profit after all costs", r["total_net_usd"] > 0),
+            ("win rate 30-45%", 0.30 <= r["win_rate"] <= 0.45),
+            ("average win >= 2x average loss", (r["payoff"] or 0) >= 2.0),
+            ("max drawdown <= 25%", r["max_dd_pct"] <= 0.25)]
+        typer.echo("    pass rule: " + " · ".join(f"{'OK' if ok else 'NO'} {lbl}" for lbl, ok in checks))
+        typer.secho(f"    verdict: {'PASSES' if r['passes'] else 'FAILS'} on {period} "
+                    f"(the holdout run is a separate, single step)",
+                    fg=typer.colors.GREEN if r["passes"] else typer.colors.RED, bold=True)
+        res["trades"].to_csv(out / f"trades_{system}_{period}.csv", index=False)
+        res["skipped"].to_csv(out / f"skipped_{system}_{period}.csv", index=False)
+        if len(res["shadow"]):
+            res["shadow"].to_csv(out / f"shadow_{system}_{period}.csv", index=False)
+        t = res["trades"]
+        picks = t.sample(min(check, len(t)), random_state=7).sort_values("entry_time")
+        p = res["params"]
+        for k, (_, tr) in enumerate(picks.iterrows(), start=1):
+            plot_turtle_trade(daily, levels, tr, out / f"check_{system}_{period}_{k}.png", p.entry_days, p.exit_days)
+        typer.echo(f"    hand check: {len(picks)} charts check_{system}_{period}_1..{len(picks)}.png "
+                   "(compare entry level, stop, exit and size with MT5 before trusting any number)")
+    curves = {f"{s} account": res["equity"] - equity for s, (res, r) in results.items() if r["trades"]}
+    if curves:
+        plot_equity_usd(curves, out / f"equity_{period}.png",
+                        f"Turtle on gold · profit on a ${equity:,.0f} account after costs · {period}",
+                        ylabel="Profit on the account (USD), marked to market, after costs")
+    typer.echo(f"\nSaved trades, skipped signals, equity_{period}.png and the check charts to data_out/turtle/")
+
+
 @data_app.command("summary")
 def data_summary() -> None:
     """Show how many bars are stored per timeframe."""

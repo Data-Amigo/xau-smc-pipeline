@@ -49,8 +49,8 @@ def swap_nights(entry: pd.Timestamp, exit_: pd.Timestamp) -> int:
     nights = 0
     for d in pd.date_range(ny_in.normalize(), ny_out.normalize(), freq="D"):
         moment = d + pd.Timedelta(hours=17)
-        if d.dayofweek < 5 and ny_in < moment <= ny_out:
-            nights += 3 if d.dayofweek == 2 else 1
+        if d.day_of_week < 5 and ny_in < moment <= ny_out:
+            nights += 3 if d.day_of_week == 2 else 1
     return nights
 
 
